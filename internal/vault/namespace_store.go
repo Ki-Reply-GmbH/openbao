@@ -497,6 +497,12 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 
 	var sealKeyShares [][]byte
 	if !exists {
+		// Unlock before the seal setup, which may call a remote KMS, and before
+		// initializeNamespace, which re-acquires the lock. The namespace is guarded
+		// meanwhile by creationDeletionMap and its tainted storage entry.
+		ns.lock.Unlock()
+		unlocked = true
+
 		if sealConfig != nil {
 			if err := ns.core.sealManager.SetSeal(ctx, sealConfig, entry, true); err != nil {
 				return nil, fmt.Errorf("failed to set namespace seal: %w", err)
@@ -507,10 +513,6 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 				return nil, fmt.Errorf("failed to initialize namespace barrier: %w", err)
 			}
 		}
-
-		// unlock before initializeNamespace since that will re-acquire the lock.
-		ns.lock.Unlock()
-		unlocked = true
 
 		// Create sys/, token/ mounts and policies for the new namespace.
 		if err := ns.initializeNamespace(ctx, entry); err != nil {
@@ -1057,6 +1059,13 @@ func (ns *NamespaceStore) UnsealNamespace(ctx context.Context, path string, key 
 
 	if namespaceToUnseal.ID == namespace.RootNamespaceID {
 		return false, errors.New("cannot unseal root namespace with this operation")
+	}
+
+	// While a namespace is created, its barrier and seal are initialized
+	// without the namespace lock held. A tainted namespace left over from an
+	// interrupted deletion must still be unsealable to complete the deletion.
+	if ns.creationDeletionMap[namespaceToUnseal.UUID] {
+		return false, errors.New("namespace is currently being created or deleted")
 	}
 
 	if !namespaceToUnseal.HasParent(parent) {

@@ -72,107 +72,129 @@ func (p *phy) Len() int {
 }
 
 // TestAutoSeal_UpgradeKeys verifies that UpgradeKeys correctly upgrades recovery key
-// and stored shares entries. Additionally we test an edge case when no recovery key
+// and stored shares entries, both for the root namespace and for a namespace with
+// its own storage prefix. Additionally we test an edge case when no recovery key
 // exists yet but UpgradeKeys still does not fail and re-encrypts the stored keys.
 func TestAutoSeal_UpgradeKeys(t *testing.T) {
-	core, _, _ := TestCoreUnsealed(t)
-	testSeal, toggleableWrapper := seal.NewTestSeal(nil)
-
-	var encKeys []string
-	changeKey := func(key string) {
-		encKeys = append(encKeys, key)
-		toggleableWrapper.Wrapper.(*wrapping.TestWrapper).SetKeyId(key)
+	tests := []struct {
+		name       string
+		metaPrefix string
+	}{
+		{
+			name: "root namespace",
+		},
+		{
+			name:       "namespace with storage prefix",
+			metaPrefix: "namespaces/test-namespace/",
+		},
 	}
 
-	// Set initial encryption key.
-	changeKey("kaz")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, _, _ := TestCoreUnsealed(t)
+			testSeal, toggleableWrapper := seal.NewTestSeal(nil)
 
-	autoSeal, err := NewAutoSeal(testSeal)
-	require.NoError(t, err)
-
-	autoSeal.SetCore(core)
-	pBackend := newTestBackend(t)
-	core.physical = pBackend
-
-	// The upgrade keys path uses core.seal for the recovery config,
-	// so point it at the autoSeal under test to simulate root namespace seal.
-	core.seal = autoSeal
-
-	ctx := t.Context()
-
-	inkeys := [][]byte{[]byte("grist"), []byte("house")}
-	require.NoError(t, autoSeal.SetStoredKeys(ctx, inkeys))
-
-	t.Run("happy path", func(t *testing.T) {
-		inRecoveryKey := []byte("falernum")
-		require.NoError(t, autoSeal.SetRecoveryKey(ctx, inRecoveryKey))
-
-		check := func() {
-			outkeys, err := autoSeal.GetStoredKeys(ctx)
-			require.NoError(t, err)
-			require.Equal(t, inkeys, outkeys)
-
-			outRecoveryKey, err := autoSeal.RecoveryKey(ctx)
-			require.NoError(t, err)
-			require.Equal(t, inRecoveryKey, outRecoveryKey)
-
-			// There should only be 2 entries in the physical backend.
-			// One for the stored keys and one for the recovery key.
-			require.Len(t, pBackend.entries, 2)
-
-			for _, phyEntries := range pBackend.entries {
-				// Calling UpgradeKeys should only add an entry if the key has changed.
-				require.Equal(t, len(encKeys), len(phyEntries))
-
-				// Each phyEntry should correspond to a key at the same index
-				// in encKeys. Iterate over each phyEntry and verify it was
-				// encrypted with its corresponding key in encKeys.
-				for i, phyEntry := range phyEntries {
-					blobInfo := &wrapping.BlobInfo{}
-					require.NoError(t, proto.Unmarshal(phyEntry.Value, blobInfo))
-					require.NotNil(t, blobInfo.KeyInfo)
-					require.Equal(t, encKeys[i], blobInfo.KeyInfo.KeyId)
-				}
+			var encKeys []string
+			changeKey := func(key string) {
+				encKeys = append(encKeys, key)
+				toggleableWrapper.Wrapper.(*wrapping.TestWrapper).SetKeyId(key)
 			}
-		}
 
-		// Verify the current state is correct before calling UpgradeKeys.
-		check()
+			// Set initial encryption key.
+			changeKey("kaz")
 
-		// Call UpgradeKeys before changing the encryption key and verify
-		// nothing has changed.
-		require.NoError(t, autoSeal.UpgradeKeys(ctx))
-		check()
+			autoSeal, err := NewAutoSeal(testSeal)
+			require.NoError(t, err)
 
-		// Change the encryption key, call UpgradeKeys, then verify
-		// the stored keys and recovery key has been re-encrypted with
-		// the new encryption key.
-		changeKey("primanti")
-		require.NoError(t, autoSeal.UpgradeKeys(ctx))
-		check()
-	})
+			autoSeal.SetCore(core)
+			autoSeal.SetMetaPrefix(tt.metaPrefix)
+			pBackend := newTestBackend(t)
+			core.physical = pBackend
 
-	t.Run("no recovery key", func(t *testing.T) {
-		// Emulate a recovery config with zero key shares and no recovery key stored.
-		require.NoError(t, autoSeal.SetRecoveryConfig(ctx, &SealConfig{Type: "static"}))
+			// The upgrade keys path uses core.seal for the recovery config,
+			// so point it at the autoSeal under test to simulate root namespace seal.
+			core.seal = autoSeal
 
-		// Nothing to upgrade while the encryption key hasn't changed.
-		require.NoError(t, autoSeal.UpgradeKeys(ctx))
+			ctx := t.Context()
 
-		// Change the encryption key; the stored keys must still be re-encrypted
-		// even though there is no recovery key to upgrade.
-		changeKey("primanti")
-		require.NoError(t, autoSeal.UpgradeKeys(ctx))
+			inkeys := [][]byte{[]byte("grist"), []byte("house")}
+			require.NoError(t, autoSeal.SetStoredKeys(ctx, inkeys))
 
-		keysBlob := pBackend.entries[StoredBarrierKeysPath]
-		require.Equal(t, 2, len(keysBlob))
+			t.Run("happy path", func(t *testing.T) {
+				inRecoveryKey := []byte("falernum")
+				require.NoError(t, autoSeal.SetRecoveryKey(ctx, inRecoveryKey))
 
-		blobInfo := &wrapping.BlobInfo{}
-		require.NoError(t, proto.Unmarshal(keysBlob[len(keysBlob)-1].Value, blobInfo))
+				check := func() {
+					outkeys, err := autoSeal.GetStoredKeys(ctx)
+					require.NoError(t, err)
+					require.Equal(t, inkeys, outkeys)
 
-		require.NotNil(t, blobInfo.KeyInfo)
-		require.Equal(t, "primanti", blobInfo.KeyInfo.KeyId)
-	})
+					outRecoveryKey, err := autoSeal.RecoveryKey(ctx)
+					require.NoError(t, err)
+					require.Equal(t, inRecoveryKey, outRecoveryKey)
+
+					// There should only be 2 entries in the physical backend,
+					// both under the storage prefix of the seal. One for the
+					// stored keys and one for the recovery key.
+					require.Len(t, pBackend.entries, 2)
+
+					for key, phyEntries := range pBackend.entries {
+						require.True(t, strings.HasPrefix(key, tt.metaPrefix))
+
+						// Calling UpgradeKeys should only add an entry if the key has changed.
+						require.Equal(t, len(encKeys), len(phyEntries))
+
+						// Each phyEntry should correspond to a key at the same index
+						// in encKeys. Iterate over each phyEntry and verify it was
+						// encrypted with its corresponding key in encKeys.
+						for i, phyEntry := range phyEntries {
+							blobInfo := &wrapping.BlobInfo{}
+							require.NoError(t, proto.Unmarshal(phyEntry.Value, blobInfo))
+							require.NotNil(t, blobInfo.KeyInfo)
+							require.Equal(t, encKeys[i], blobInfo.KeyInfo.KeyId)
+						}
+					}
+				}
+
+				// Verify the current state is correct before calling UpgradeKeys.
+				check()
+
+				// Call UpgradeKeys before changing the encryption key and verify
+				// nothing has changed.
+				require.NoError(t, autoSeal.UpgradeKeys(ctx))
+				check()
+
+				// Change the encryption key, call UpgradeKeys, then verify
+				// the stored keys and recovery key has been re-encrypted with
+				// the new encryption key.
+				changeKey("primanti")
+				require.NoError(t, autoSeal.UpgradeKeys(ctx))
+				check()
+			})
+
+			t.Run("no recovery key", func(t *testing.T) {
+				// Emulate a recovery config with zero key shares and no recovery key stored.
+				require.NoError(t, autoSeal.SetRecoveryConfig(ctx, &SealConfig{Type: "static"}))
+
+				// Nothing to upgrade while the encryption key hasn't changed.
+				require.NoError(t, autoSeal.UpgradeKeys(ctx))
+
+				// Change the encryption key; the stored keys must still be re-encrypted
+				// even though there is no recovery key to upgrade.
+				changeKey("primanti")
+				require.NoError(t, autoSeal.UpgradeKeys(ctx))
+
+				keysBlob := pBackend.entries[tt.metaPrefix+StoredBarrierKeysPath]
+				require.Equal(t, 2, len(keysBlob))
+
+				blobInfo := &wrapping.BlobInfo{}
+				require.NoError(t, proto.Unmarshal(keysBlob[len(keysBlob)-1].Value, blobInfo))
+
+				require.NotNil(t, blobInfo.KeyInfo)
+				require.Equal(t, "primanti", blobInfo.KeyInfo.KeyId)
+			})
+		})
+	}
 }
 
 func TestAutoSeal_HealthCheck(t *testing.T) {
