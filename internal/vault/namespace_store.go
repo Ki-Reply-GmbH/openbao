@@ -1061,6 +1061,13 @@ func (ns *NamespaceStore) UnsealNamespace(ctx context.Context, path string, key 
 		return false, errors.New("cannot unseal root namespace with this operation")
 	}
 
+	// While a namespace is created, its barrier and seal are initialized
+	// without the namespace lock held. A tainted namespace left over from an
+	// interrupted deletion must still be unsealable to complete the deletion.
+	if ns.creationDeletionMap[namespaceToUnseal.UUID] {
+		return false, errors.New("namespace is currently being created or deleted")
+	}
+
 	if !namespaceToUnseal.HasParent(parent) {
 		return false, errors.New("namespace from context is not the parent of the target namespace to unseal")
 	}

@@ -2138,3 +2138,61 @@ func TestNamespaceStore_UnsealRollbackOnFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestNamespaceStore_UnsealNamespaceBeingCreated verifies that a namespace being
+// created, whose barrier and seal are initialized without the namespace lock
+// held, cannot be unsealed concurrently.
+func TestNamespaceStore_UnsealNamespaceBeingCreated(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		creating bool
+		wantErr  bool
+	}{
+		{
+			name:     "namespace being created is rejected",
+			creating: true,
+			wantErr:  true,
+		},
+		{
+			name: "namespace not being created is unsealed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, _, _ := TestCoreUnsealed(t)
+			ctx := namespace.RootContext(context.Background())
+
+			keys := TestCoreCreateSealedNamespaces(t, c, &namespace.Namespace{Path: "foo/"})
+			ns, err := c.namespaceStore.GetNamespaceByPath(ctx, "foo/")
+			require.NoError(t, err)
+			require.True(t, c.NamespaceSealed(ns))
+
+			if tt.creating {
+				c.namespaceStore.lock.Lock()
+				c.namespaceStore.creationDeletionMap[ns.UUID] = true
+				c.namespaceStore.lock.Unlock()
+			}
+
+			var unsealed bool
+			for _, key := range keys["foo/"] {
+				unsealed, err = TestNamespaceUnseal(c, ns, key)
+				if err != nil {
+					break
+				}
+			}
+
+			if tt.wantErr {
+				require.ErrorContains(t, err, "being created or deleted")
+				require.True(t, c.NamespaceSealed(ns))
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, unsealed)
+			require.False(t, c.NamespaceSealed(ns))
+		})
+	}
+}
