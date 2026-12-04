@@ -469,9 +469,13 @@ func (ij *invalidationJob) Execute() error {
 		return ij.keyringTermInvalidation(ctx, ns.Path)
 	case ij.nsKey == namespaceSealKMSConfigPath:
 		// The auto seal configuration of a namespace was updated on the active
-		// node; rebuild the in-memory seal so it uses the new configuration.
-		ij.fatal = true
-		return ij.im.core.sealManager.ReloadNamespaceSeal(ctx, ns)
+		// node. Rebuilding the seal calls the KMS, so it runs in the background,
+		// and an unreachable KMS must not restart this node.
+		go func() {
+			if err := ij.im.core.sealManager.ReloadNamespaceSeal(ij.im.core.activeContext.Load(), ns); err != nil {
+				ij.im.dispacherLogger.Warn("failed to reload namespace seal configuration", "namespace", ns.Path, "error", err)
+			}
+		}()
 	case isCoreKeyPath(ij.nsKey):
 		// No need to invalidate these entries.
 	case strings.HasPrefix(ij.key, coreLeaderPrefix):
@@ -539,8 +543,14 @@ func (ij *invalidationJob) namespaceInvalidation(ctx context.Context) error {
 	switch {
 	case err != nil:
 		return err
-	case child == nil, ij.im.core.NamespaceSealed(child):
+	case child == nil:
 		// Nothing to do.
+		return nil
+	case ij.im.core.NamespaceSealed(child):
+		// A namespace protected by an auto seal is unsealed by this node with
+		// its own KMS; this runs in the background to keep KMS calls out of
+		// the invalidation queue.
+		go ij.im.core.namespaceStore.autoUnsealOnNode(ij.im.core.activeContext.Load(), child)
 		return nil
 	}
 

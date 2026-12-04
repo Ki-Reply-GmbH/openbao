@@ -6,6 +6,7 @@ package vault
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
@@ -125,6 +126,120 @@ func TestVerifyNamespaceSealSwap(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestSealManager_RootKeySharingExcludesAutoSeal(t *testing.T) {
+	t.Parallel()
+	c, _, _ := TestCoreUnsealed(t)
+	rootCtx := namespace.RootContext(context.Background())
+
+	autoNs := testCreateStaticNamespace(t, c)
+	shamirNs := &namespace.Namespace{Path: "bar/"}
+	TestCoreCreateUnsealedNamespaces(t, c, shamirNs)
+	shamirNs, err := c.namespaceStore.GetNamespaceByPath(rootCtx, "bar/")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		uuid     string
+		wantKeys bool
+	}{
+		{
+			name:     "shamir namespace keys are shared",
+			uuid:     shamirNs.UUID,
+			wantKeys: true,
+		},
+		{
+			name: "auto seal namespace keys are not shared",
+			uuid: autoNs.UUID,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.wantKeys, slices.Contains(c.sealManager.NamespacesWithKeys(), tt.uuid))
+
+			keys, err := c.NamespaceKeys(rootCtx, []string{tt.uuid})
+			require.NoError(t, err)
+			require.Equal(t, tt.wantKeys, len(keys) == 1)
+		})
+	}
+}
+
+func TestNamespaceStore_AutoUnsealOnNode(t *testing.T) {
+	t.Parallel()
+	c, _, _ := TestCoreUnsealed(t)
+	rootCtx := namespace.RootContext(context.Background())
+	ns := testCreateStaticNamespace(t, c)
+
+	// Seal the namespace on this node only, as a standby sees a namespace
+	// created on the active node, without marking it manually sealed.
+	c.namespaceStore.lock.Lock()
+	require.NoError(t, c.namespaceStore.sealNamespaceLocked(rootCtx, ns))
+	c.namespaceStore.lock.Unlock()
+	require.True(t, c.NamespaceSealed(ns))
+
+	tests := []struct {
+		name string
+	}{
+		{name: "sealed namespace is unsealed with the node KMS"},
+		{name: "a second call on the unsealed namespace is a no-op"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c.namespaceStore.autoUnsealOnNode(rootCtx, ns)
+			require.False(t, c.NamespaceSealed(ns))
+			require.Empty(t, c.sealManager.PendingAutoUnseal())
+		})
+	}
+}
+
+// TestNamespaceStore_InvalidateUnreachableKMS verifies that a node which cannot
+// use the KMS of a namespace created on another node keeps working, and unseals
+// the namespace once the KMS is available.
+func TestNamespaceStore_InvalidateUnreachableKMS(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		manuallySealed bool
+	}{
+		{name: "namespace is unsealed once the KMS is available"},
+		{name: "manually sealed namespace stays sealed", manuallySealed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, _, _ := TestCoreUnsealed(t)
+			s := c.namespaceStore
+			rootCtx := namespace.RootContext(context.Background())
+			ns := testCreateStaticNamespace(t, c)
+
+			// Forget the namespace seal, as on a node that never loaded it.
+			if tt.manuallySealed {
+				require.NoError(t, s.SealNamespace(rootCtx, "foo"))
+			} else {
+				s.lock.Lock()
+				require.NoError(t, s.sealNamespaceLocked(rootCtx, ns))
+				s.lock.Unlock()
+			}
+			c.sealManager.RemoveNamespace(ns)
+			testWriteNamespaceKMSConfig(t, c, ns, "test-key", "")
+
+			child, _, err := s.Invalidate(rootCtx, namespace.RootNamespaceUUID, ns.UUID)
+			require.NoError(t, err)
+			require.True(t, c.NamespaceSealed(child))
+			s.autoUnsealOnNode(rootCtx, child)
+			require.True(t, c.NamespaceSealed(child))
+			require.Equal(t, 1, s.retryPendingAutoUnseal(rootCtx))
+
+			testWriteNamespaceKMSConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 1))
+			require.Equal(t, 0, s.retryPendingAutoUnseal(rootCtx))
+			require.Equal(t, tt.manuallySealed, c.NamespaceSealed(child))
 		})
 	}
 }
