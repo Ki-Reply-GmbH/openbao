@@ -10,6 +10,8 @@ import (
 
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	"github.com/openbao/go-kms-wrapping/wrappers/static/v2"
+	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/v2/internal/helper/namespace"
 	vaultseal "github.com/openbao/openbao/v2/internal/vault/seal"
 	"github.com/stretchr/testify/require"
 )
@@ -68,6 +70,56 @@ func TestVerifySealRoundTrip(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			err := verifySealRoundTrip(context.Background(), tt.access(t))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestVerifyNamespaceSealSwap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		seed    int
+		wantErr bool
+	}{
+		{
+			name: "same KMS key passes",
+			seed: 1,
+		},
+		{
+			name:    "different KMS key cannot decrypt stored keys",
+			seed:    2,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, _, _ := TestCoreUnsealed(t)
+			rootCtx := namespace.RootContext(context.Background())
+
+			// The namespace is created with the static key derived from seed 1.
+			req := logical.TestRequest(t, logical.UpdateOperation, "namespaces/foo")
+			req.Data["seal"] = testStaticSealStanza("")
+			_, err := c.systemBackend.HandleRequest(rootCtx, req)
+			require.NoError(t, err)
+
+			ns, err := c.namespaceStore.GetNamespaceByPath(rootCtx, "foo/")
+			require.NoError(t, err)
+			require.NotNil(t, ns)
+
+			newSeal, err := NewAutoSeal(testStaticAccess(t, "test-key", tt.seed))
+			require.NoError(t, err)
+			newSeal.SetCore(c)
+			newSeal.SetMetaPrefix(NamespaceStoragePathPrefix(ns))
+
+			err = verifyNamespaceSealSwap(rootCtx, newSeal)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
