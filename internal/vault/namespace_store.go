@@ -335,7 +335,15 @@ func (ns *NamespaceStore) retryPendingAutoUnseal(ctx context.Context) int {
 	remaining := 0
 
 	for _, pending := range sm.PendingAutoUnseal() {
-		if err := sm.SetSeal(ctx, &pending.sealConfig, pending.ns, false); err != nil {
+		// Build the seal from the stored configuration, or rebuild it if one
+		// exists, so that a configuration updated meanwhile is picked up.
+		var err error
+		if sm.NamespaceSeal(pending.ns.UUID) == nil {
+			err = sm.SetSeal(ctx, &pending.sealConfig, pending.ns, false)
+		} else {
+			err = sm.ReloadNamespaceSeal(ctx, pending.ns)
+		}
+		if err != nil {
 			ns.logger.Debug("namespace auto seal still unavailable", "namespace", pending.ns.Path, "error", err)
 			remaining++
 			continue

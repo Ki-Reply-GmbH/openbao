@@ -57,12 +57,22 @@ func TestNamespaceStore_AutoUnsealRetry(t *testing.T) {
 		// breakConfig makes the auto seal of the namespace unusable at the
 		// next boot, as an unreachable KMS would.
 		breakConfig func(t *testing.T, c *Core, ns *namespace.Namespace)
+		// fixViaAPI restores a working configuration through the config/seal
+		// endpoint instead of writing it to storage directly.
+		fixViaAPI bool
 	}{
+		{
+			name: "stored keys cannot be decrypted",
+			breakConfig: func(t *testing.T, c *Core, ns *namespace.Namespace) {
+				testWriteNamespaceKMSConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 9))
+			},
+		},
 		{
 			name: "wrapper cannot be configured",
 			breakConfig: func(t *testing.T, c *Core, ns *namespace.Namespace) {
 				testWriteNamespaceKMSConfig(t, c, ns, "test-key", "")
 			},
+			fixViaAPI: true,
 		},
 	}
 
@@ -116,7 +126,14 @@ func TestNamespaceStore_AutoUnsealRetry(t *testing.T) {
 
 			// Once the KMS works again, the retry unseals the namespace and
 			// its data is available again.
-			testWriteNamespaceKMSConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 1))
+			if tt.fixViaAPI {
+				req := logical.TestRequest(t, logical.UpdateOperation, "namespaces/foo/config/seal")
+				req.Data["seal"] = testStaticSealStanza("")
+				_, err := c.systemBackend.HandleRequest(rootCtx, req)
+				require.NoError(t, err)
+			} else {
+				testWriteNamespaceKMSConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 1))
+			}
 			require.Equal(t, 0, c.namespaceStore.retryPendingAutoUnseal(rootCtx))
 			require.False(t, c.NamespaceSealed(ns), "namespace must be unsealed after retry")
 			require.Empty(t, c.sealManager.PendingAutoUnseal())
