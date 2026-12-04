@@ -269,7 +269,7 @@ func (ns *NamespaceStore) loadNamespacesRecursive(
 			// Namespaces protected by an auto seal are unsealed right away with
 			// the barrier key stored encrypted by their KMS, so their children
 			// can be loaded through their own barrier.
-			if err := ns.core.sealManager.UnsealWithStoredKeys(ctx, &namespace); err != nil {
+			if _, err := ns.core.sealManager.UnsealWithStoredKeys(ctx, &namespace); err != nil {
 				ns.deferAutoUnseal(&namespace, &sealConfig, err)
 				return true, nil
 			}
@@ -335,36 +335,87 @@ func (ns *NamespaceStore) retryPendingAutoUnseal(ctx context.Context) int {
 	remaining := 0
 
 	for _, pending := range sm.PendingAutoUnseal() {
-		// Build the seal from the stored configuration, or rebuild it if one
-		// exists, so that a configuration updated meanwhile is picked up.
-		var err error
-		if sm.NamespaceSeal(pending.ns.UUID) == nil {
-			err = sm.SetSeal(ctx, &pending.sealConfig, pending.ns, false)
-		} else {
-			err = sm.ReloadNamespaceSeal(ctx, pending.ns)
-		}
-		if err != nil {
-			ns.logger.Debug("namespace auto seal still unavailable", "namespace", pending.ns.Path, "error", err)
-			remaining++
+		target, err := ns.GetNamespace(ctx, pending.ns.UUID)
+		if err == nil && target == nil {
+			// Deleted meanwhile.
+			sm.RemoveNamespace(pending.ns)
 			continue
 		}
-		if err := sm.UnsealWithStoredKeys(ctx, pending.ns); err != nil {
-			ns.logger.Debug("namespace auto unseal still failing", "namespace", pending.ns.Path, "error", err)
+		if err != nil || target.Tainted {
+			// Still being created or deleted.
 			remaining++
 			continue
 		}
 
-		sm.ClearPendingAutoUnseal(pending.ns.UUID)
-		ns.logger.Info("namespace unsealed after its KMS became reachable", "namespace", pending.ns.Path)
+		// The namespace may have been unsealed meanwhile, for example manually
+		// with recovery key shares; its post-unseal steps already ran then.
+		if !ns.core.NamespaceSealed(target) {
+			sm.ClearPendingAutoUnseal(target.UUID)
+			continue
+		}
+
+		if err := sm.RefreshNamespaceAutoSeal(ctx, target); err != nil {
+			ns.logger.Debug("namespace auto seal still unavailable", "namespace", target.Path, "error", err)
+			remaining++
+			continue
+		}
+		if target.ManuallySealed {
+			// Its seal is available again, but unsealing is up to an operator.
+			sm.ClearPendingAutoUnseal(target.UUID)
+			continue
+		}
+
+		unsealed, err := sm.UnsealWithStoredKeys(ctx, target)
+		if err != nil {
+			ns.logger.Debug("namespace auto unseal still failing", "namespace", target.Path, "error", err)
+			remaining++
+			continue
+		}
+
+		sm.ClearPendingAutoUnseal(target.UUID)
+		if !unsealed {
+			// Unsealed meanwhile by another caller, which ran the post-unseal
+			// steps already.
+			continue
+		}
+		ns.logger.Info("namespace unsealed after its KMS became reachable", "namespace", target.Path)
 
 		// Load the children of the namespace and run the post-unseal steps,
 		// such as mounting its secret engines and auth methods.
-		if err := ns.unsealNamespace(ctx, pending.ns); err != nil {
-			ns.logger.Error("failed to load namespace after auto unseal", "namespace", pending.ns.Path, "error", err)
+		if err := ns.unsealNamespace(ctx, target); err != nil {
+			ns.logger.Error("failed to load namespace after auto unseal", "namespace", target.Path, "error", err)
 		}
 	}
 
 	return remaining
+}
+
+// autoUnsealOnNode unseals a namespace protected by an auto seal with the KMS
+// connection of this node, after it was created or unsealed on another one. If
+// the KMS cannot be used, the namespace is left to the background retry.
+func (ns *NamespaceStore) autoUnsealOnNode(ctx context.Context, target *namespace.Namespace) {
+	sm := ns.core.sealManager
+	if !sm.IsAutoSealed(target.UUID) || target.ManuallySealed || target.Tainted || !ns.core.NamespaceSealed(target) {
+		return
+	}
+
+	err := sm.RefreshNamespaceAutoSeal(ctx, target)
+	var unsealed bool
+	if err == nil {
+		unsealed, err = sm.UnsealWithStoredKeys(ctx, target)
+	}
+	if err != nil {
+		ns.deferAutoUnseal(target, sm.autoSealConfig(target.UUID), err)
+		return
+	}
+
+	sm.ClearPendingAutoUnseal(target.UUID)
+	if !unsealed {
+		return
+	}
+	if err := ns.unsealNamespace(ctx, target); err != nil {
+		ns.logger.Error("failed to load namespace after auto unseal", "namespace", target.Path, "error", err)
+	}
 }
 
 // setupNamespaceStore is used to initialize the namespace store
@@ -451,8 +502,14 @@ func (ns *NamespaceStore) Invalidate(ctx context.Context, parentUUID, childUUID 
 		if err := entry.DecodeJSON(&config); err != nil {
 			return nil, false, err
 		}
-		if err := ns.core.sealManager.SetSeal(ctx, &config, &child, false); err != nil {
-			return nil, false, err
+		if config.Type == vaultseal.WrapperTypeShamir.String() {
+			if err := ns.core.sealManager.SetSeal(ctx, &config, &child, false); err != nil {
+				return nil, false, err
+			}
+		} else if ns.core.sealManager.NamespaceSeal(child.UUID) == nil {
+			// Building an auto seal calls the KMS, which must not happen with the
+			// lock held nor fail the invalidation; autoUnsealOnNode does it later.
+			ns.core.sealManager.RegisterPendingAutoUnseal(&child, &config)
 		}
 	}
 
@@ -1221,6 +1278,10 @@ func (ns *NamespaceStore) UnsealNamespace(ctx context.Context, path string, key 
 	if err := ns.writeNamespace(ctx, ns.core.NamespaceView(parent), nsCopy); err != nil {
 		return true, fmt.Errorf("failed to modify namespace: %w", err)
 	}
+
+	// A namespace waiting for its KMS and unsealed manually no longer needs
+	// the background retry.
+	ns.core.sealManager.ClearPendingAutoUnseal(namespaceToUnseal.UUID)
 
 	// Unlock before calling unsealNamespace; we recurse back into the namespace
 	// store here.
