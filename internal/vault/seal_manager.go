@@ -1216,6 +1216,40 @@ func (sm *SealManager) UnsealWithRootKey(ctx context.Context, ns *namespace.Name
 	return nil
 }
 
+// isAutoSealedLocked reports whether a namespace is protected by an auto seal,
+// including a namespace still waiting for its first successful unseal. The
+// caller must hold the lock.
+func (sm *SealManager) isAutoSealedLocked(nsUUID string) bool {
+	if s := sm.sealByNamespace[nsUUID]; s != nil {
+		return s.BarrierType() != vaultseal.WrapperTypeShamir
+	}
+	_, pending := sm.pendingAutoUnsealByNamespace[nsUUID]
+	return pending
+}
+
+// autoSealConfig returns the barrier seal configuration of a namespace protected
+// by an auto seal, which always has a single stored key.
+func (sm *SealManager) autoSealConfig(nsUUID string) *SealConfig {
+	sm.lock.RLock()
+	defer sm.lock.RUnlock()
+
+	config := &SealConfig{SecretShares: 1, SecretThreshold: 1}
+	if s := sm.sealByNamespace[nsUUID]; s != nil {
+		config.Type = s.BarrierType().String()
+	} else if pending, ok := sm.pendingAutoUnsealByNamespace[nsUUID]; ok {
+		config.Type = pending.sealConfig.Type
+	}
+	return config
+}
+
+// IsAutoSealed reports whether a namespace is protected by an auto seal.
+func (sm *SealManager) IsAutoSealed(nsUUID string) bool {
+	sm.lock.RLock()
+	defer sm.lock.RUnlock()
+
+	return sm.isAutoSealedLocked(nsUUID)
+}
+
 // NamespacesWithKeys is a list of namespace UUIDs which have been unsealed.
 func (sm *SealManager) NamespacesWithKeys() []string {
 	sm.lock.RLock()
@@ -1231,6 +1265,11 @@ func (sm *SealManager) NamespacesWithKeys() []string {
 		ns := nsBarrier.Namespace()
 		if nsBarrier.Sealed() || ns.UUID == namespace.RootNamespaceUUID {
 			// Skip sealed or root namespaces
+			return false
+		}
+		if sm.isAutoSealedLocked(ns.UUID) {
+			// Auto sealed namespaces are unsealed by every node through its
+			// own seal wrapper, never through root key sharing.
 			return false
 		}
 
@@ -1256,6 +1295,11 @@ func (sm *SealManager) NamespacesMissingKeys() []string {
 		ns := nsBarrier.Namespace()
 		if !nsBarrier.Sealed() || ns.UUID == namespace.RootNamespaceUUID {
 			// Skip unsealed or root namespaces.
+			return false
+		}
+		if sm.isAutoSealedLocked(ns.UUID) {
+			// Auto sealed namespaces are unsealed by every node through its
+			// own seal wrapper, never through root key sharing.
 			return false
 		}
 
@@ -1349,6 +1393,11 @@ func (c *Core) SetNamespaceKeys(rpcCtx context.Context, keys map[string][]byte) 
 
 	var errs error
 	for uuid, encRootKey := range keys {
+		if c.sealManager.IsAutoSealed(uuid) {
+			c.logger.Debug("ignoring shared root key of a namespace protected by an auto seal", "uuid", uuid)
+			continue
+		}
+
 		rootKey, err := c.barrier.Decrypt(ctx, fmt.Sprintf(namespaceUnsealKeyPath, uuid), encRootKey)
 		if err != nil {
 			errs = multierror.Append(errs, fmt.Errorf("for namespace %v: failed to decrypt root key: %w", uuid, err))
@@ -1407,6 +1456,12 @@ func (c *Core) NamespaceKeys(rpcCtx context.Context, namespaces []string) (map[s
 	rootKeys := make(map[string][]byte, len(namespaces))
 
 	for _, uuid := range namespaces {
+		if c.sealManager.IsAutoSealed(uuid) {
+			// Every node unseals these namespaces through its own seal
+			// wrapper.
+			continue
+		}
+
 		ns, err := c.namespaceStore.GetNamespace(ctx, uuid)
 		switch {
 		case err != nil:

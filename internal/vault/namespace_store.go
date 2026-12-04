@@ -473,6 +473,19 @@ func (ns *NamespaceStore) retryAutoUnseal(ctx context.Context, uuid string, pend
 	return true
 }
 
+// autoUnsealOnNode unseals a namespace protected by an auto seal with the seal
+// wrapper of this node, after it was created or unsealed on another one. If the
+// wrapper cannot be used, the namespace is left to the background retry.
+func (ns *NamespaceStore) autoUnsealOnNode(ctx context.Context, target *namespace.Namespace) {
+	sm := ns.core.sealManager
+	if !sm.IsAutoSealed(target.UUID) || target.ManuallySealed || target.Tainted || !ns.core.NamespaceSealed(target) {
+		return
+	}
+
+	sm.RegisterPendingAutoUnseal(target, sm.autoSealConfig(target.UUID))
+	ns.unsealDeferredAutoSeals(ctx, []*namespace.Namespace{target})
+}
+
 // setupNamespaceStore is used to initialize the namespace store
 // when the vault is being unsealed.
 func (c *Core) setupNamespaceStore(ctx context.Context) error {
@@ -557,8 +570,15 @@ func (ns *NamespaceStore) Invalidate(ctx context.Context, parentUUID, childUUID 
 		if err := entry.DecodeJSON(&config); err != nil {
 			return nil, false, err
 		}
-		if err := ns.core.sealManager.SetSeal(ctx, &config, &child, false); err != nil {
-			return nil, false, err
+		if config.Type == vaultseal.WrapperTypeShamir.String() {
+			if err := ns.core.sealManager.SetSeal(ctx, &config, &child, false); err != nil {
+				return nil, false, err
+			}
+		} else if ns.core.sealManager.NamespaceSeal(child.UUID) == nil {
+			// Building an auto seal calls the seal wrapper, which must not happen
+			// with the lock held nor fail the invalidation; autoUnsealOnNode does
+			// it later.
+			ns.core.sealManager.RegisterPendingAutoUnseal(&child, &config)
 		}
 	}
 
