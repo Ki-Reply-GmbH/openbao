@@ -2244,6 +2244,10 @@ func (s standardUnsealStrategy) unseal(ctx context.Context, logger log.Logger, c
 	c.metricsCh = make(chan struct{})
 	go c.emitMetricsActiveNode(c.metricsCh)
 
+	// Re-encrypt the keys of auto sealed namespaces whose KMS key changed. This
+	// calls the KMS of each namespace, which must not delay the active node.
+	go c.sealManager.UpgradeNamespaceKeys(c.activeContext.Load())
+
 	// Establish version timestamps at the end of unseal on active nodes only.
 	return c.handleVersionTimeStamps(ctx)
 }
@@ -2394,10 +2398,6 @@ func (c *Core) postUnseal(ctx context.Context, ctxCancelFunc context.CancelFunc,
 		// need to unseal.
 		seal.StartHealthCheck()
 	}
-
-	// Namespaces protected by an auto seal re-encrypt their keys in the same
-	// way when their KMS key changes.
-	c.sealManager.UpgradeNamespaceKeys(c.activeContext.Load())
 
 	// This is intentionally (almost) the last block in this function. We want
 	// to allow writes just before allowing client requests, to ensure
