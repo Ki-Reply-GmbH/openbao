@@ -7,10 +7,14 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/openbao/openbao/v2/internal/helper/namespace"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // testStaticKeyStanza returns a seal stanza for the builtin static wrapper
@@ -145,4 +149,105 @@ func TestNamespaceBackend_UpdateSealConfig(t *testing.T) {
 			require.False(t, c.NamespaceSealed(ns), "namespace should be unsealed after restart")
 		})
 	}
+}
+
+// testNamespaceStoredKeyID returns the id of the KMS key that the stored keys of
+// a namespace are encrypted with.
+func testNamespaceStoredKeyID(t *testing.T, c *Core, ns *namespace.Namespace) string {
+	t.Helper()
+	pe, err := c.physical.Get(context.Background(), NamespaceStoragePathPrefix(ns)+StoredBarrierKeysPath)
+	require.NoError(t, err)
+	require.NotNil(t, pe)
+	blobInfo := &wrapping.BlobInfo{}
+	require.NoError(t, proto.Unmarshal(pe.Value, blobInfo))
+	return blobInfo.KeyInfo.KeyId
+}
+
+// TestSealManager_UpgradeNamespaceKeysStaleSeal verifies that a node holding an
+// outdated seal configuration does not re-encrypt keys with the previous KMS key.
+func TestSealManager_UpgradeNamespaceKeysStaleSeal(t *testing.T) {
+	t.Parallel()
+	c, _, _ := TestCoreUnsealed(t)
+	ctx := namespace.RootContext(context.Background())
+	ns := testCreateStaticNamespace(t, c)
+
+	update := func(stanza string) {
+		kmsConfig, err := parseAutoSealUpdateConfig(stanza)
+		require.NoError(t, err)
+		require.NoError(t, c.sealManager.UpdateNamespaceSeal(ctx, ns, kmsConfig))
+	}
+
+	// Keep a seal which still prefers the old key, as a node would that missed
+	// the last configuration update.
+	update(testStaticKeyStanza("test-key", 1, "key-2", 2))
+	stale := c.sealManager.NamespaceSeal(ns.UUID)
+	update(testStaticKeyStanza("key-2", 2, "test-key", 1))
+	require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
+
+	c.sealManager.lock.Lock()
+	c.sealManager.sealByNamespace[ns.UUID] = stale
+	c.sealManager.lock.Unlock()
+
+	c.sealManager.UpgradeNamespaceKeys(ctx)
+	require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
+}
+
+// hookedBackend calls onGet after reading the entry at the given path, and before
+// returning it to the caller.
+type hookedBackend struct {
+	physical.Backend
+	path  string
+	onGet func()
+}
+
+func (b *hookedBackend) Get(ctx context.Context, key string) (*physical.Entry, error) {
+	entry, err := b.Backend.Get(ctx, key)
+	if key == b.path {
+		b.onGet()
+	}
+	return entry, err
+}
+
+// TestSealManager_UpgradeKeysDuringRotation verifies that re-encrypting the
+// stored keys of a namespace never overwrites a concurrently rotated root key.
+func TestSealManager_UpgradeKeysDuringRotation(t *testing.T) {
+	t.Parallel()
+	c, _, _ := TestCoreUnsealed(t)
+	ctx := namespace.RootContext(context.Background())
+	ns := testCreateStaticNamespace(t, c)
+
+	// The stored keys are first read by the test-before-swap guard, then to be
+	// re-encrypted. Rotate the root key right after that second read; the
+	// rotation may have to wait for the re-encryption to complete.
+	var reads int
+	rotated := make(chan error, 1)
+	c.physical = &hookedBackend{
+		Backend: c.physical,
+		path:    NamespaceStoragePathPrefix(ns) + StoredBarrierKeysPath,
+		onGet: func() {
+			if reads++; reads != 2 {
+				return
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				rotated <- c.sealManager.RotateBarrierRootKey(ctx, ns)
+			}()
+			select {
+			case <-done:
+			case <-time.After(250 * time.Millisecond):
+			}
+		},
+	}
+
+	kmsConfig, err := parseAutoSealUpdateConfig(testStaticKeyStanza("key-2", 2, "test-key", 1))
+	require.NoError(t, err)
+	require.NoError(t, c.sealManager.UpdateNamespaceSeal(ctx, ns, kmsConfig))
+	require.NoError(t, <-rotated)
+
+	rootKey, err := c.sealManager.GetRootKey(ctx, ns)
+	require.NoError(t, err)
+	storedKeys, err := c.sealManager.NamespaceSeal(ns.UUID).GetStoredKeys(ctx)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{rootKey}, storedKeys)
 }
