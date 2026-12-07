@@ -76,6 +76,8 @@ func (sm *SealManager) setRotationConfig(nsUUID string, recovery bool, newConfig
 // of the unseal key to perform rotation, rotates root key independent from recovery
 // key shares or Shamir (KEK).
 func (sm *SealManager) RotateBarrierRootKey(ctx context.Context, ns *namespace.Namespace) error {
+	defer sm.lockStoredKeys(ns.UUID)()
+
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
@@ -142,6 +144,8 @@ func (sm *SealManager) RotateBarrierKey(ctx context.Context, ns *namespace.Names
 // InitRotation will either initialize the rotation of barrier or recovery key
 // depending on the value of recovery parameter.
 func (sm *SealManager) InitRotation(ctx context.Context, ns *namespace.Namespace, newConfig *SealConfig, recovery bool) (*RekeyResult, error) {
+	defer sm.lockStoredKeys(ns.UUID)()
+
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
@@ -186,6 +190,8 @@ func (sm *SealManager) CancelRotation(ctx context.Context, nsUUID string, recove
 // UpdateRotation is used to provide a new key share for the rotation
 // of barrier or recovery key.
 func (sm *SealManager) UpdateRotation(ctx context.Context, ns *namespace.Namespace, key []byte, nonce string, recovery bool) (*RekeyResult, error) {
+	defer sm.lockStoredKeys(ns.UUID)()
+
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
@@ -693,6 +699,8 @@ func (sm *SealManager) requireVerification(rotationConfig *SealConfig, rotationR
 
 // VerifyRotation verifies the progress of the verification of the rotation operation.
 func (sm *SealManager) VerifyRotation(ctx context.Context, ns *namespace.Namespace, key []byte, nonce string, recovery bool) (ret *RekeyVerifyResult, err error) {
+	defer sm.lockStoredKeys(ns.UUID)()
+
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
