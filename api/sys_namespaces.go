@@ -95,6 +95,11 @@ type CreateNamespaceOutput struct {
 	CustomMetadata map[string]string `json:"custom_metadata"`
 	KeyShares      []string          `json:"key_shares"`
 	KeyThreshold   int               `json:"key_threshold"`
+
+	// RecoveryKeyShares and RecoveryKeyThreshold are set instead of KeyShares
+	// and KeyThreshold for a namespace protected by an auto seal.
+	RecoveryKeyShares    []string `json:"recovery_key_shares"`
+	RecoveryKeyThreshold int      `json:"recovery_key_threshold"`
 }
 
 // PatchNamespaceInput is the input for the PatchNamespace operation.

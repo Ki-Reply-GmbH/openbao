@@ -319,10 +319,10 @@ type SealConfig struct {
 	// Stores the progress of the verification operation (key shares)
 	VerificationProgress shamir.Shares `json:"-"`
 
-	// kmsConfig and recoveryConfig are only set in memory when creating a
-	// namespace protected by an auto seal. They are never persisted as part
-	// of the seal configuration.
-	kmsConfig      *namespaceKMSConfig
+	// wrapperConfig and recoveryConfig carry the request data when an auto seal
+	// namespace is created. Both are persisted in their own entries: the wrapper
+	// configuration under the parent barrier, the recovery one by InitializeRecovery.
+	wrapperConfig  map[string]string
 	recoveryConfig *SealConfig
 }
 

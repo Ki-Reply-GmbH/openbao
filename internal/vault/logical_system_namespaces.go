@@ -508,11 +508,8 @@ func parseAutoSealConfig(kms *configutil.KMS, data *framework.FieldData) (*SealC
 		Type:            kms.Type,
 		SecretShares:    1,
 		SecretThreshold: 1,
-		kmsConfig: &namespaceKMSConfig{
-			Type:   kms.Type,
-			Config: wrapperConfig,
-		},
-		recoveryConfig: recoveryConfig,
+		wrapperConfig:   wrapperConfig,
+		recoveryConfig:  recoveryConfig,
 	}, nil
 }
 

@@ -14,7 +14,7 @@ import (
 )
 
 // testStaticSealStanza returns a seal stanza for the builtin static wrapper,
-// which needs no external KMS, followed by the given extra settings.
+// which needs no external service, followed by the given extra settings.
 func testStaticSealStanza(extra string) string {
 	return fmt.Sprintf(`seal "static" {
     current_key_id = "test-key"
@@ -24,8 +24,6 @@ func testStaticSealStanza(extra string) string {
 }
 
 func TestNamespaceBackend_CreateAutoSeal(t *testing.T) {
-	t.Parallel()
-
 	tests := []struct {
 		name            string
 		seal            string
@@ -75,7 +73,6 @@ func TestNamespaceBackend_CreateAutoSeal(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			c, rootShares, _ := TestCoreUnsealed(t)
 			b := c.systemBackend
 			rootCtx := namespace.RootContext(context.Background())
@@ -121,6 +118,64 @@ func TestNamespaceBackend_CreateAutoSeal(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, ns)
 			require.False(t, c.NamespaceSealed(ns), "namespace should be unsealed after restart")
+		})
+	}
+}
+
+// TestNamespaceBackend_AutoSealManualSeal verifies the seal status of a
+// namespace protected by an auto seal, and that it can only be sealed manually
+// when recovery key shares exist to unseal it again.
+func TestNamespaceBackend_AutoSealManualSeal(t *testing.T) {
+	tests := []struct {
+		name          string
+		recovery      string
+		wantThreshold int
+		wantShares    int
+		wantSealErr   bool
+	}{
+		{
+			name: "namespace with recovery key shares can be sealed",
+			recovery: `    recovery_shares = 3
+    recovery_threshold = 2`,
+			wantThreshold: 2,
+			wantShares:    3,
+		},
+		{
+			name: "namespace without recovery key shares cannot be sealed",
+			recovery: `    recovery_shares = 0
+    recovery_threshold = 0`,
+			wantSealErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _, _ := TestCoreUnsealed(t)
+			b := c.systemBackend
+			rootCtx := namespace.RootContext(context.Background())
+
+			req := logical.TestRequest(t, logical.UpdateOperation, "namespaces/foo")
+			req.Data["seal"] = testStaticSealStanza(tt.recovery)
+			_, err := b.HandleRequest(rootCtx, req)
+			require.NoError(t, err)
+
+			req = logical.TestRequest(t, logical.ReadOperation, "namespaces/foo/seal-status")
+			resp, err := b.HandleRequest(rootCtx, req)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantThreshold, resp.Data["t"])
+			require.Equal(t, tt.wantShares, resp.Data["n"])
+
+			req = logical.TestRequest(t, logical.UpdateOperation, "namespaces/foo/seal")
+			_, err = b.HandleRequest(rootCtx, req)
+			ns, nsErr := c.namespaceStore.GetNamespaceByPath(rootCtx, "foo/")
+			require.NoError(t, nsErr)
+			if tt.wantSealErr {
+				require.Error(t, err)
+				require.False(t, c.NamespaceSealed(ns))
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, c.NamespaceSealed(ns))
 		})
 	}
 }

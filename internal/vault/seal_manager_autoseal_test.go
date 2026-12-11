@@ -28,7 +28,7 @@ func testStaticAccess(t *testing.T, keyID string, seed int) vaultseal.Access {
 }
 
 // corruptingAccess wraps a seal access and alters every decrypted value, to
-// simulate a KMS configuration that does not round-trip correctly.
+// simulate a seal wrapper configuration that does not round-trip correctly.
 type corruptingAccess struct {
 	vaultseal.Access
 }
@@ -42,8 +42,6 @@ func (c *corruptingAccess) Decrypt(ctx context.Context, blob *wrapping.BlobInfo,
 }
 
 func TestVerifySealRoundTrip(t *testing.T) {
-	t.Parallel()
-
 	tests := []struct {
 		name    string
 		access  func(t *testing.T) vaultseal.Access
@@ -66,8 +64,9 @@ func TestVerifySealRoundTrip(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			err := verifySealRoundTrip(context.Background(), tt.access(t))
+			s, err := NewAutoSeal(tt.access(t))
+			require.NoError(t, err)
+			err = s.VerifyRoundTrip(context.Background())
 			if tt.wantErr {
 				require.Error(t, err)
 				return
