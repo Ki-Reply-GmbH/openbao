@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -21,10 +22,12 @@ import (
 	"github.com/hashicorp/go-secure-stdlib/base62"
 	uuid "github.com/hashicorp/go-uuid"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/v2/internal/helper/configutil"
 	"github.com/openbao/openbao/v2/internal/helper/fairshare"
 	"github.com/openbao/openbao/v2/internal/helper/namespace"
 	"github.com/openbao/openbao/v2/internal/vault/barrier"
 	"github.com/openbao/openbao/v2/internal/vault/policy"
+	vaultseal "github.com/openbao/openbao/v2/internal/vault/seal"
 )
 
 // Namespace id length; upstream uses 5 characters so we use one more to
@@ -57,6 +60,11 @@ const (
 		1 /* final view clearing */
 )
 
+// namespaceAutoUnsealRetryInterval is the delay between automatic unseal
+// attempts for namespaces whose seal wrapper was unavailable when they were
+// loaded. It matches the root seal's health check interval while unhealthy.
+const namespaceAutoUnsealRetryInterval = configutil.DefaultSealHealthCheckIntervalUnhealthy
+
 // knownNamespaceCoreEntriesToCleanup is a "whitelist" of known paths to storage
 // entries we delete during final view clearing while namespace deletion.
 var knownNamespaceCoreEntriesToCleanup = []string{
@@ -64,6 +72,7 @@ var knownNamespaceCoreEntriesToCleanup = []string{
 	barrier.RootKeyPath,
 	barrier.ShamirKekPath,
 	barrierSealConfigPath,
+	namespaceSealWrapperConfigPath,
 	recoverySealConfigPath,
 	recoveryKeyPath,
 	StoredBarrierKeysPath,
@@ -99,6 +108,10 @@ type NamespaceStore struct {
 	deletionDispatcher            *fairshare.JobManager
 	creationDeletionJobContext    context.Context
 	creationDeletionJobCancelFunc context.CancelFunc
+
+	// autoUnsealRetryRunning is true while the background process retries
+	// unsealing namespaces protected by an auto seal.
+	autoUnsealRetryRunning atomic.Bool
 
 	// logger is the server logger copied over from core
 	logger hclog.Logger
@@ -187,7 +200,7 @@ func (ns *NamespaceStore) loadNamespacesLocked(ctx context.Context) error {
 	}
 
 	if err := logical.WithTransaction(ctx, ns.storage, func(s logical.Storage) error {
-		return ns.loadNamespacesRecursive(ctx, s, s, loadNamespaceInsert)
+		return ns.loadNamespacesRecursive(ctx, s, s, loadNamespaceInsert, nil)
 	}); err != nil {
 		return err
 	}
@@ -200,12 +213,13 @@ func (ns *NamespaceStore) loadNamespacesLocked(ctx context.Context) error {
 	return nil
 }
 
-// loadNamespacesRecursive reads all namespaces from a given namespace store view,
-// recursing into the respective namespace store views of any discovered namespaces
-// to load an entire namespace tree.
+// loadNamespacesRecursive reads all namespaces from a namespace store view and
+// recurses into the views of any namespaces found, loading the whole tree. If
+// deferred is set, auto seal namespaces are left sealed and appended to it.
 func (ns *NamespaceStore) loadNamespacesRecursive(
 	ctx context.Context, barrier, view logical.Storage,
 	callback func(*namespace.Namespace) error,
+	deferred *[]*namespace.Namespace,
 ) error {
 	return logical.HandleListPage(ctx, view, namespaceStoreSubPath, 100, func(page int, index int, entry string) (bool, error) {
 		item, err := view.Get(ctx, namespaceStoreSubPath+entry)
@@ -224,32 +238,232 @@ func (ns *NamespaceStore) loadNamespacesRecursive(
 
 		namespace.Locked = namespace.UnlockKey != ""
 
-		if err := callback(&namespace); err != nil {
-			return false, err
-		}
-
 		childView := NamespaceScopedView(barrier, &namespace)
 
 		// Check if this namespace has a seal config, i.e., it is a sealable
-		// namespace. In that case, we can stop recursing this branch as the
-		// namespace isn't unsealed yet, as we would not be able to read any
-		// children.
-		if sealConfigEntry, err := childView.Get(ctx, barrierSealConfigPath); err != nil {
+		// namespace. If it stays sealed, we stop recursing this branch, as we
+		// would not be able to read any children.
+		sealConfigEntry, err := childView.Get(ctx, barrierSealConfigPath)
+		if err != nil {
 			return false, fmt.Errorf("failed to read seal config entry for namespace %s: %w", namespace.ID, err)
-		} else if sealConfigEntry != nil {
-			var sealConfig SealConfig
-			if err := sealConfigEntry.DecodeJSON(&sealConfig); err != nil {
-				return false, fmt.Errorf("failed to decode seal config entry for namespace %s: %w", namespace.ID, err)
-			}
-			return true, ns.core.sealManager.SetSeal(ctx, &sealConfig, &namespace, false)
 		}
 
-		if err := ns.loadNamespacesRecursive(ctx, barrier, childView, callback); err != nil {
+		if sealConfigEntry == nil {
+			if err := callback(&namespace); err != nil {
+				return false, err
+			}
+			if err := ns.loadNamespacesRecursive(ctx, barrier, childView, callback, deferred); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+
+		var sealConfig SealConfig
+		if err := sealConfigEntry.DecodeJSON(&sealConfig); err != nil {
+			return false, fmt.Errorf("failed to decode seal config entry for namespace %s: %w", namespace.ID, err)
+		}
+
+		// The seal is set up, and an auto seal unsealed, before the namespace is
+		// handed to callback, so that callback sees its final seal state.
+		unsealed, err := ns.setupLoadedSeal(ctx, &namespace, &sealConfig, deferred)
+		if err != nil {
 			return false, err
 		}
+		if err := callback(&namespace); err != nil {
+			return false, err
+		}
+		if !unsealed {
+			return true, nil
+		}
 
-		return true, nil
+		// The children are stored in the namespace's own barrier, under the
+		// namespace's storage prefix.
+		nsBarrier := ns.core.sealManager.NamespaceBarrier(namespace.Path)
+		return true, ns.loadNamespacesRecursive(ctx, nsBarrier, NamespaceScopedView(nsBarrier, &namespace), callback, deferred)
 	}, nil)
+}
+
+// setupLoadedSeal sets up the seal of a loaded namespace and returns whether it
+// is unsealed. An auto seal namespace is unsealed at once with its stored key, so
+// its children can be loaded; if deferred is set, it is appended to it instead.
+func (ns *NamespaceStore) setupLoadedSeal(ctx context.Context, target *namespace.Namespace, sealConfig *SealConfig, deferred *[]*namespace.Namespace) (bool, error) {
+	isShamir := sealConfig.Type == vaultseal.WrapperTypeShamir.String()
+	if !isShamir && deferred != nil {
+		ns.core.sealManager.RegisterPendingAutoUnseal(target, sealConfig)
+		*deferred = append(*deferred, target)
+		return false, nil
+	}
+	if err := ns.core.sealManager.SetSeal(ctx, sealConfig, target, false); err != nil {
+		if isShamir {
+			return false, err
+		}
+		ns.deferAutoUnseal(target, sealConfig, err)
+		return false, nil
+	}
+	if isShamir || target.ManuallySealed {
+		return false, nil
+	}
+
+	if err := ns.core.sealManager.UnsealWithStoredKeys(ctx, target); err != nil {
+		ns.deferAutoUnseal(target, sealConfig, err)
+		return false, nil
+	}
+	return true, nil
+}
+
+// deferAutoUnseal records a namespace protected by an auto seal that failed to
+// unseal. It stays sealed, as do its children, and its unseal is retried in the
+// background without blocking the server startup.
+func (ns *NamespaceStore) deferAutoUnseal(target *namespace.Namespace, sealConfig *SealConfig, cause error) {
+	ns.logger.Warn("unable to unseal namespace with its auto seal, will retry",
+		"namespace", target.Path, "retry_interval", namespaceAutoUnsealRetryInterval, "error", cause)
+	ns.core.sealManager.RegisterPendingAutoUnseal(target, sealConfig)
+	ns.startAutoUnsealRetry()
+}
+
+// startAutoUnsealRetry starts the background retry of the pending namespace
+// unseals, unless it is already running.
+func (ns *NamespaceStore) startAutoUnsealRetry() {
+	if ns.autoUnsealRetryRunning.CompareAndSwap(false, true) {
+		go ns.runAutoUnsealRetry()
+	}
+}
+
+// unsealDeferredAutoSeals unseals the namespaces protected by an auto seal that
+// were found while loading a namespace, without holding the namespace lock.
+// Those still failing stay sealed and pending, and are retried in the background.
+func (ns *NamespaceStore) unsealDeferredAutoSeals(ctx context.Context, deferred []*namespace.Namespace) {
+	if len(deferred) == 0 {
+		return
+	}
+	pending := ns.core.sealManager.PendingAutoUnseal()
+	for _, target := range deferred {
+		entry, ok := pending[target.UUID]
+		if !ok || ns.retryAutoUnseal(ctx, target.UUID, entry) {
+			continue
+		}
+		ns.logger.Warn("unable to unseal namespace with its auto seal, will retry",
+			"namespace", target.Path, "retry_interval", namespaceAutoUnsealRetryInterval)
+		ns.startAutoUnsealRetry()
+	}
+}
+
+// runAutoUnsealRetry periodically retries unsealing namespaces that are
+// unable to reach their wrapper. It stops when no namespaces are waiting
+// or when the namespace store shuts down.
+func (ns *NamespaceStore) runAutoUnsealRetry() {
+	ctx := ns.creationDeletionJobContext
+	ticker := time.NewTicker(namespaceAutoUnsealRetryInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			ns.autoUnsealRetryRunning.Store(false)
+			return
+		case <-ticker.C:
+		}
+
+		if ns.retryPendingAutoUnseal(ctx) > 0 {
+			continue
+		}
+
+		// Stop when nothing is left, unless a namespace was deferred while
+		// stopping, in which case this goroutine keeps the retry running.
+		ns.autoUnsealRetryRunning.Store(false)
+		if len(ns.core.sealManager.PendingAutoUnseal()) == 0 ||
+			!ns.autoUnsealRetryRunning.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+// retryPendingAutoUnseal makes one unseal attempt for every namespace waiting
+// for its seal wrapper and returns how many are still waiting afterwards.
+func (ns *NamespaceStore) retryPendingAutoUnseal(ctx context.Context) int {
+	remaining := 0
+	for uuid, pending := range ns.core.sealManager.PendingAutoUnseal() {
+		if ctx.Err() != nil {
+			return remaining + 1
+		}
+		if !ns.retryAutoUnseal(ctx, uuid, pending) {
+			remaining++
+		}
+	}
+	return remaining
+}
+
+// retryAutoUnseal makes one unseal attempt for a pending namespace and returns
+// true once it needs no more retries. The seal wrapper is called without the
+// namespace lock, and the namespace is checked again under it before unsealing.
+func (ns *NamespaceStore) retryAutoUnseal(ctx context.Context, uuid string, pending *pendingAutoUnseal) bool {
+	sm := ns.core.sealManager
+
+	target, err := ns.GetNamespace(ctx, uuid)
+	switch {
+	case err != nil:
+		return false
+	case target == nil:
+		// Deleted meanwhile: drop its pending entry and placeholder barrier.
+		sm.RemoveNamespace(pending.ns)
+		return true
+	case target.Tainted:
+		return false
+	}
+
+	if err := sm.SetSeal(ctx, &pending.sealConfig, target, false); err != nil {
+		ns.logger.Debug("namespace seal wrapper still unavailable", "namespace", target.Path, "error", err)
+		return false
+	}
+	if target.ManuallySealed {
+		// The seal is available again; unsealing is up to an operator.
+		sm.ClearPendingAutoUnseal(uuid)
+		return true
+	}
+
+	rootKey, err := sm.StoredRootKey(ctx, target)
+	if err != nil {
+		ns.logger.Debug("namespace auto unseal still failing", "namespace", target.Path, "error", err)
+		return false
+	}
+
+	ns.lock.Lock()
+	current, ok := ns.namespacesByUUID[uuid]
+	switch {
+	case !ok:
+		ns.lock.Unlock()
+		sm.RemoveNamespace(pending.ns)
+		return true
+	case current.ManuallySealed:
+		ns.lock.Unlock()
+		sm.ClearPendingAutoUnseal(uuid)
+		return true
+	case current.Tainted || ns.creationDeletionMap[uuid]:
+		ns.lock.Unlock()
+		return false
+	case !ns.core.NamespaceSealed(current):
+		ns.lock.Unlock()
+		sm.ClearPendingAutoUnseal(uuid)
+		return true
+	}
+	err = sm.UnsealWithRootKey(ctx, current, rootKey)
+	ns.lock.Unlock()
+	if err != nil {
+		ns.logger.Debug("namespace auto unseal still failing", "namespace", current.Path, "error", err)
+		return false
+	}
+
+	// Load the children of the namespace and run the post-unseal steps, such
+	// as mounting its secret engines and auth methods. On failure the namespace
+	// is sealed again and stays pending.
+	if err := ns.unsealNamespace(ctx, current); err != nil {
+		ns.logger.Error("failed to load namespace after auto unseal", "namespace", current.Path, "error", err)
+		return false
+	}
+
+	sm.ClearPendingAutoUnseal(uuid)
+	ns.logger.Info("namespace unsealed after its seal wrapper became available", "namespace", current.Path)
+	return true
 }
 
 // setupNamespaceStore is used to initialize the namespace store
@@ -512,6 +726,15 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize namespace barrier: %w", err)
 			}
+
+			// Auto seals have no unseal key shares; the shares returned to the
+			// caller are the recovery key shares instead.
+			if sealConfig.recoveryConfig != nil {
+				sealKeyShares, err = ns.core.sealManager.InitializeRecovery(ctx, entry, sealConfig.recoveryConfig)
+				if err != nil {
+					return nil, fmt.Errorf("failed to initialize namespace recovery key: %w", err)
+				}
+			}
 		}
 
 		// Create sys/, token/ mounts and policies for the new namespace.
@@ -532,8 +755,10 @@ func (ns *NamespaceStore) setNamespaceLocked(ctx context.Context, nsEntry *names
 		return nil, fmt.Errorf("failed to persist namespace: %w", err)
 	}
 
-	// Seal the namespace, as we've finished the setup.
-	if sealConfig != nil {
+	// Seal the namespace, as we've finished the setup. Namespaces protected by
+	// an auto seal are left unsealed, since no operator action is required to
+	// unseal them.
+	if sealConfig != nil && sealConfig.Type == vaultseal.WrapperTypeShamir.String() {
 		if err := ns.sealNamespaceLocked(ctx, entry); err != nil {
 			return nil, fmt.Errorf("failed to seal namespace: %w", err)
 		}
@@ -983,6 +1208,16 @@ func (ns *NamespaceStore) SealNamespace(ctx context.Context, path string) error 
 		return errors.New("namespace from context is not the parent of the target namespace to seal")
 	}
 
+	// A namespace protected by an auto seal can only be unsealed manually with
+	// recovery key shares; refuse to seal it while none have been generated.
+	recoveryConfig, isAutoSeal, err := ns.core.sealManager.AutoSealRecoveryConfig(ctx, namespaceToSeal)
+	if err != nil {
+		return fmt.Errorf("failed to read recovery configuration: %w", err)
+	}
+	if isAutoSeal && (recoveryConfig == nil || recoveryConfig.SecretShares == 0) {
+		return errors.New("unable to seal namespace without recovery key shares to unseal it; generate them first")
+	}
+
 	// Mark the namespace as manually sealed before we seal it; this ensures
 	// future loads will reflect the desired status. Additionally, standbys will
 	// see this update and seal the namespace accordingly.
@@ -990,6 +1225,9 @@ func (ns *NamespaceStore) SealNamespace(ctx context.Context, path string) error 
 	nsCopy := namespaceToSeal.Clone(true /* preserve unlock */)
 	if err := ns.writeNamespace(ctx, ns.core.NamespaceView(parent), nsCopy); err != nil {
 		return fmt.Errorf("failed to persist namespace: %w", err)
+	}
+	if entry, ok := ns.namespacesByUUID[namespaceToSeal.UUID]; ok {
+		entry.ManuallySealed = true
 	}
 
 	return ns.sealNamespaceLocked(ctx, namespaceToSeal)
@@ -1095,13 +1333,23 @@ func (ns *NamespaceStore) UnsealNamespace(ctx context.Context, path string, key 
 	if err := ns.writeNamespace(ctx, ns.core.NamespaceView(parent), nsCopy); err != nil {
 		return true, fmt.Errorf("failed to modify namespace: %w", err)
 	}
+	if entry, ok := ns.namespacesByUUID[namespaceToUnseal.UUID]; ok {
+		entry.ManuallySealed = false
+	}
 
 	// Unlock before calling unsealNamespace; we recurse back into the namespace
 	// store here.
 	unlock = false
 	ns.lock.Unlock()
 
-	return true, ns.unsealNamespace(ctx, namespaceToUnseal)
+	if err := ns.unsealNamespace(ctx, namespaceToUnseal); err != nil {
+		return true, err
+	}
+
+	// A namespace waiting for its seal wrapper and unsealed manually no longer
+	// needs the background retry, once its unseal has completed.
+	ns.core.sealManager.ClearPendingAutoUnseal(namespaceToUnseal.UUID)
+	return true, nil
 }
 
 func (ns *NamespaceStore) unsealNamespace(ctx context.Context, namespaceToUnseal *namespace.Namespace) (err error) {
@@ -1117,7 +1365,7 @@ func (ns *NamespaceStore) unsealNamespace(ctx context.Context, namespaceToUnseal
 		}
 	}()
 
-	var collected []*namespace.Namespace
+	var collected, deferred []*namespace.Namespace
 	collected = append(collected, namespaceToUnseal.Clone(false))
 
 	// Recurse loading all new namespaces starting at this one.
@@ -1131,9 +1379,11 @@ func (ns *NamespaceStore) unsealNamespace(ctx context.Context, namespaceToUnseal
 		ns.namespacesByUUID[namespaceToUnseal.UUID] = namespaceToUnseal
 		ns.namespacesByAccessor[namespaceToUnseal.ID] = namespaceToUnseal
 
-		nsStorage := ns.core.NamespaceView(namespaceToUnseal)
-		return logical.WithTransaction(ctx, nsStorage, func(s logical.Storage) error {
-			return ns.loadNamespacesRecursive(ctx, s, s, func(newNs *namespace.Namespace) error {
+		// The children are stored in the barrier protecting this namespace,
+		// under the namespace's storage prefix.
+		nsBarrier := ns.core.sealManager.NamespaceBarrierByLongestPrefix(namespaceToUnseal.Path)
+		return logical.WithTransaction(ctx, nsBarrier, func(s logical.Storage) error {
+			return ns.loadNamespacesRecursive(ctx, s, NamespaceScopedView(s, namespaceToUnseal), func(newNs *namespace.Namespace) error {
 				if _, ok := ns.namespacesByUUID[newNs.UUID]; ok {
 					return fmt.Errorf("namespace with UUID %q is not unique in storage", newNs.UUID)
 				}
@@ -1148,7 +1398,7 @@ func (ns *NamespaceStore) unsealNamespace(ctx context.Context, namespaceToUnseal
 				}
 
 				return nil
-			})
+			}, &deferred)
 		})
 	}(); err != nil {
 		return err
@@ -1162,6 +1412,9 @@ func (ns *NamespaceStore) unsealNamespace(ctx context.Context, namespaceToUnseal
 		}
 	}
 
+	// Children protected by an auto seal are unsealed last, as the seal wrapper
+	// is called without the namespace lock. Each one loads its own children.
+	ns.unsealDeferredAutoSeals(ctx, deferred)
 	return nil
 }
 

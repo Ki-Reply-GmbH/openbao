@@ -318,6 +318,12 @@ type SealConfig struct {
 
 	// Stores the progress of the verification operation (key shares)
 	VerificationProgress shamir.Shares `json:"-"`
+
+	// wrapperConfig and recoveryConfig carry the request data when an auto seal
+	// namespace is created. Both are persisted in their own entries: the wrapper
+	// configuration under the parent barrier, the recovery one by InitializeRecovery.
+	wrapperConfig  map[string]string
+	recoveryConfig *SealConfig
 }
 
 // baseValidate is used as a shared base between `Validate` and `ValidateRecovery`

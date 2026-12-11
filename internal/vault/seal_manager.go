@@ -5,21 +5,37 @@ package vault
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 
 	"github.com/armon/go-radix"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-multierror"
 	"github.com/hashicorp/go-uuid"
+	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	"github.com/openbao/openbao/sdk/v2/helper/shamir"
 	"github.com/openbao/openbao/v2/internal/helper/namespace"
 	"github.com/openbao/openbao/v2/internal/vault/barrier"
 	vaultseal "github.com/openbao/openbao/v2/internal/vault/seal"
 )
 
+// namespaceSealWrapperConfigPath holds the configuration of the seal wrapper of
+// a namespace protected by an auto seal. Like the seal configuration, it is
+// stored under the parent barrier, scoped to the namespace storage prefix.
+const namespaceSealWrapperConfigPath = "core/seal-wrapper-config"
+
 var ErrNotSealable = errors.New("namespace is not sealable")
+
+// pendingAutoUnseal is a namespace protected by an auto seal that could not be
+// unsealed when it was loaded, typically because its seal wrapper could not
+// reach its key management service.
+type pendingAutoUnseal struct {
+	ns         *namespace.Namespace
+	sealConfig SealConfig
+}
 
 // ErrInvalidKey is returned if there is a user-based error with a provided
 // unseal key. This will be shown to the user, so should not contain
@@ -52,6 +68,10 @@ type SealManager struct {
 	rotationConfigByNamespace    map[string]*rotationConfig
 	barrierByNamespacePath       *radix.Tree
 
+	// pendingAutoUnsealByNamespace holds the namespaces protected by an auto
+	// seal that could not be unsealed when loaded, waiting to be retried.
+	pendingAutoUnsealByNamespace map[string]*pendingAutoUnseal
+
 	// logger is the server logger copied over from core
 	logger hclog.Logger
 }
@@ -68,6 +88,7 @@ func NewSealManager(core *Core, logger hclog.Logger) *SealManager {
 		},
 		unlockInformationByNamespace: make(map[string]*unlockInformation),
 		rotationConfigByNamespace:    make(map[string]*rotationConfig),
+		pendingAutoUnsealByNamespace: make(map[string]*pendingAutoUnseal),
 		logger:                       logger,
 	}
 }
@@ -81,6 +102,9 @@ func (c *Core) SetupSealManager() {
 
 // sealAll seals barriers of all namespaces and resets seal manager state.
 func (sm *SealManager) sealAll() error {
+	sm.lock.Lock()
+	defer sm.lock.Unlock()
+
 	var errs error
 	sm.barrierByNamespacePath.Walk(func(path string, b any) bool {
 		if b != nil {
@@ -97,6 +121,7 @@ func (sm *SealManager) sealAll() error {
 func (sm *SealManager) Reset() {
 	sm.unlockInformationByNamespace = map[string]*unlockInformation{}
 	sm.rotationConfigByNamespace = map[string]*rotationConfig{}
+	sm.pendingAutoUnsealByNamespace = map[string]*pendingAutoUnseal{}
 }
 
 // SetSeal creates a seal with provided config and sets it as provided namespace seal;
@@ -117,11 +142,6 @@ func (sm *SealManager) SetSeal(ctx context.Context, sealConfig *SealConfig, ns *
 
 	metaPrefix := NamespaceStoragePathPrefix(ns)
 
-	// Seal type would depend on the provided arguments
-	defaultSeal := NewDefaultSeal(vaultseal.NewAccess(vaultseal.NewShamirWrapper()))
-	defaultSeal.SetCore(sm.core)
-	defaultSeal.SetMetaPrefix(metaPrefix)
-
 	// The configuration access should always at least use the parent's seal
 	// configuration information.
 	parent, ok := ns.ParentPath()
@@ -129,28 +149,76 @@ func (sm *SealManager) SetSeal(ctx context.Context, sealConfig *SealConfig, ns *
 		return fmt.Errorf("cannot seal the root namespace via this approach")
 	}
 	parentBarrier := sm.NamespaceBarrierByLongestPrefix(parent)
-	defaultSeal.SetConfigAccess(parentBarrier)
+	configAccess := &secureStorageAccess{barrier: parentBarrier}
 
 	ctx = namespace.ContextWithNamespace(ctx, ns)
-	if err := defaultSeal.Init(ctx); err != nil {
+
+	// The seal type depends on the provided configuration: Shamir seals need
+	// no further information, while auto seals are built from the wrapper
+	// configuration supplied at creation or read back from storage.
+	var nsSeal Seal
+	var wrapperConfig map[string]string
+	if sealConfig.Type == vaultseal.WrapperTypeShamir.String() {
+		nsSeal = NewDefaultSeal(vaultseal.NewAccess(vaultseal.NewShamirWrapper()))
+	} else {
+		var err error
+		wrapperConfig = sealConfig.wrapperConfig
+		if !writeToStorage {
+			wrapperConfig, err = readNamespaceWrapperConfig(ctx, configAccess, metaPrefix)
+			if err != nil {
+				return err
+			}
+		}
+		if wrapperConfig == nil {
+			return errors.New("missing seal wrapper configuration")
+		}
+		nsSeal, err = sm.newNamespaceAutoSeal(ctx, sealConfig.Type, wrapperConfig)
+		if err != nil {
+			return err
+		}
+	}
+
+	nsSeal.SetCore(sm.core)
+	nsSeal.SetMetaPrefix(metaPrefix)
+	nsSeal.SetConfigAccess(parentBarrier)
+
+	if err := nsSeal.Init(ctx); err != nil {
+		_ = nsSeal.Finalize(ctx)
 		return fmt.Errorf("error initializing seal: %w", err)
 	}
 
-	// Initializing a seal may call a remote KMS, so it runs without the lock;
-	// the lock is only taken to record the seal, checking it again first.
-	sm.lock.Lock()
-	defer sm.lock.Unlock()
+	// A new auto seal configuration must work for both encryption and
+	// decryption before the namespace is created on top of it.
+	if as, ok := nsSeal.(*autoSeal); ok && writeToStorage {
+		if err := as.VerifyRoundTrip(ctx); err != nil {
+			_ = nsSeal.Finalize(ctx)
+			return fmt.Errorf("auto seal verification failed: %w", err)
+		}
+	}
 
+	// The calls to the seal wrapper above run without the lock, so that a slow
+	// key management service, or a transit seal served by this same server,
+	// cannot block other requests.
+	sm.lock.Lock()
 	if _, ok := sm.sealByNamespace[ns.UUID]; ok {
+		sm.lock.Unlock()
+		_ = nsSeal.Finalize(ctx)
 		return nil
 	}
 
 	nsBarrier := barrier.NewAESGCMBarrier(sm.core.physical, ns)
 	sm.barrierByNamespacePath.Insert(ns.Path, nsBarrier)
-	sm.sealByNamespace[ns.UUID] = defaultSeal
+	sm.sealByNamespace[ns.UUID] = nsSeal
+	sm.lock.Unlock()
 
 	if writeToStorage {
-		if err := defaultSeal.SetBarrierConfig(ctx, sealConfig); err != nil {
+		if as, ok := nsSeal.(*autoSeal); ok {
+			if err := as.SetWrapperConfig(ctx, wrapperConfig); err != nil {
+				return err
+			}
+		}
+
+		if err := nsSeal.SetBarrierConfig(ctx, sealConfig); err != nil {
 			return fmt.Errorf("failed to set barrier config: %w", err)
 		}
 	}
@@ -158,19 +226,150 @@ func (sm *SealManager) SetSeal(ctx context.Context, sealConfig *SealConfig, ns *
 	return nil
 }
 
+// readNamespaceWrapperConfig reads back the seal wrapper configuration of a
+// namespace from under its parent barrier. It cannot be a method of the seal,
+// which is built from this very configuration.
+func readNamespaceWrapperConfig(ctx context.Context, configAccess StorageAccess, metaPrefix string) (map[string]string, error) {
+	buf, err := configAccess.Get(ctx, metaPrefix+namespaceSealWrapperConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read seal wrapper configuration: %w", err)
+	}
+	if buf == nil {
+		return nil, errors.New("seal wrapper configuration not found")
+	}
+
+	var config map[string]string
+	if err := json.Unmarshal(buf, &config); err != nil {
+		return nil, fmt.Errorf("failed to decode seal wrapper configuration: %w", err)
+	}
+
+	return config, nil
+}
+
+// newNamespaceAutoSeal builds an auto seal for a namespace through the KMS
+// plugin catalog. Wrappers never read environment variables in this context,
+// so that a namespace cannot pick up configuration belonging to the server.
+func (sm *SealManager) newNamespaceAutoSeal(ctx context.Context, sealType string, wrapperConfig map[string]string) (Seal, error) {
+	if sm.core.kmsPluginCatalog == nil {
+		return nil, errors.New("no KMS plugin catalog available")
+	}
+
+	wrapper, _, err := sm.core.kmsPluginCatalog.ConfigureWrapper(ctx, sealType,
+		wrapping.WithConfigMap(wrapperConfig), wrapping.WithDisallowEnvVars(true))
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure %q wrapper: %w", sealType, err)
+	}
+
+	access := vaultseal.NewAccess(wrapper)
+	nsSeal, err := NewAutoSeal(access)
+	if err != nil {
+		_ = access.Finalize(ctx)
+		return nil, fmt.Errorf("failed to create auto seal: %w", err)
+	}
+
+	return nsSeal, nil
+}
+
 // RemoveNamespace removes the given namespace from the SealManager's internal state.
 func (sm *SealManager) RemoveNamespace(ns *namespace.Namespace) {
 	sm.lock.Lock()
-	defer sm.lock.Unlock()
 
-	if _, ok := sm.sealByNamespace[ns.UUID]; !ok {
+	nsSeal, hasSeal := sm.sealByNamespace[ns.UUID]
+	_, pending := sm.pendingAutoUnsealByNamespace[ns.UUID]
+	if !hasSeal && !pending {
+		sm.lock.Unlock()
 		return
 	}
 
 	delete(sm.sealByNamespace, ns.UUID)
 	delete(sm.unlockInformationByNamespace, ns.UUID)
 	delete(sm.rotationConfigByNamespace, ns.UUID)
+	delete(sm.pendingAutoUnsealByNamespace, ns.UUID)
 	sm.barrierByNamespacePath.Delete(ns.Path)
+	sm.lock.Unlock()
+
+	// Release the seal wrapper, which may hold an external plugin process.
+	if nsSeal != nil {
+		if err := nsSeal.Finalize(context.Background()); err != nil {
+			sm.logger.Warn("failed to finalize namespace seal", "namespace", ns.Path, "error", err)
+		}
+	}
+}
+
+// RegisterPendingAutoUnseal records a namespace protected by an auto seal that
+// could not be unsealed when loaded. A sealed barrier is registered for it if
+// none exists yet, so that the namespace and its children are reported sealed.
+func (sm *SealManager) RegisterPendingAutoUnseal(ns *namespace.Namespace, sealConfig *SealConfig) {
+	sm.lock.Lock()
+	defer sm.lock.Unlock()
+
+	if sm.namespaceBarrier(ns.Path) == nil {
+		sm.barrierByNamespacePath.Insert(ns.Path, barrier.NewAESGCMBarrier(sm.core.physical, ns))
+	}
+	sm.pendingAutoUnsealByNamespace[ns.UUID] = &pendingAutoUnseal{
+		ns:         ns,
+		sealConfig: *sealConfig,
+	}
+}
+
+// PendingAutoUnseal returns a copy of the namespaces waiting for an auto unseal
+// retry, by namespace UUID.
+func (sm *SealManager) PendingAutoUnseal() map[string]*pendingAutoUnseal {
+	sm.lock.RLock()
+	defer sm.lock.RUnlock()
+
+	return maps.Clone(sm.pendingAutoUnsealByNamespace)
+}
+
+// pendingRecoveryConfig reads the recovery configuration of a namespace waiting
+// for an auto unseal retry, whose seal may not exist yet. The caller must hold
+// the lock.
+func (sm *SealManager) pendingRecoveryConfig(ctx context.Context, ns *namespace.Namespace) (*SealConfig, error) {
+	parent, ok := ns.ParentPath()
+	if !ok {
+		return nil, errors.New("root namespace has no pending auto unseal")
+	}
+	configAccess := &secureStorageAccess{barrier: sm.namespaceBarrierByLongestPrefix(parent)}
+
+	buf, err := configAccess.Get(ctx, NamespaceStoragePathPrefix(ns)+recoverySealConfigPath)
+	if err != nil || buf == nil {
+		return nil, err
+	}
+
+	config := &SealConfig{}
+	if err := json.Unmarshal(buf, config); err != nil {
+		return nil, err
+	}
+	return config, nil
+}
+
+// AutoSealRecoveryConfig returns the recovery configuration of a namespace
+// protected by an auto seal, including one still waiting for its seal wrapper.
+// The returned bool is false if the namespace is not protected by an auto seal.
+func (sm *SealManager) AutoSealRecoveryConfig(ctx context.Context, ns *namespace.Namespace) (*SealConfig, bool, error) {
+	sm.lock.RLock()
+	defer sm.lock.RUnlock()
+
+	if seal := sm.sealByNamespace[ns.UUID]; seal != nil {
+		if !seal.RecoveryKeySupported() {
+			return nil, false, nil
+		}
+		config, err := seal.RecoveryConfig(ctx)
+		return config, true, err
+	}
+	if _, ok := sm.pendingAutoUnsealByNamespace[ns.UUID]; ok {
+		config, err := sm.pendingRecoveryConfig(ctx, ns)
+		return config, true, err
+	}
+	return nil, false, nil
+}
+
+// ClearPendingAutoUnseal removes a namespace from the auto unseal retry list.
+func (sm *SealManager) ClearPendingAutoUnseal(nsUUID string) {
+	sm.lock.Lock()
+	defer sm.lock.Unlock()
+
+	delete(sm.pendingAutoUnsealByNamespace, nsUUID)
 }
 
 // NamespaceView returns the BarrierView that applies to the given namespace.
@@ -252,10 +451,25 @@ func (sm *SealManager) SealStatus(ctx context.Context, ns *namespace.Namespace) 
 	sm.lock.RLock()
 	defer sm.lock.RUnlock()
 
-	// Verify that seal exists for a namespace
+	// Verify that seal exists for a namespace. A namespace waiting for an
+	// auto unseal retry may have no seal yet, but is reported as sealed.
 	seal := sm.sealByNamespace[ns.UUID]
 	if seal == nil {
-		return nil, ErrNotSealable
+		pending, ok := sm.pendingAutoUnsealByNamespace[ns.UUID]
+		if !ok {
+			return nil, ErrNotSealable
+		}
+		status := &SealStatusResponse{
+			Type:             pending.sealConfig.Type,
+			Initialized:      true,
+			Sealed:           true,
+			RecoverySeal:     true,
+			RecoverySealType: RecoveryTypeShamir,
+		}
+		if recoveryConfig, err := sm.pendingRecoveryConfig(ctx, ns); err == nil && recoveryConfig != nil {
+			status.T, status.N = recoveryConfig.SecretThreshold, recoveryConfig.SecretShares
+		}
+		return status, nil
 	}
 
 	// Check barrier
@@ -290,12 +504,26 @@ func (sm *SealManager) SealStatus(ctx context.Context, ns *namespace.Namespace) 
 		progress, nonce = len(info.Parts), info.Nonce
 	}
 
+	// For auto seals the barrier configuration always holds a single stored
+	// key; the shares an operator deals with are the recovery key shares.
+	threshold, shares := sealConfig.SecretThreshold, sealConfig.SecretShares
+	if seal.RecoveryKeySupported() {
+		recoveryConfig, err := seal.RecoveryConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		threshold, shares = 0, 0
+		if recoveryConfig != nil {
+			threshold, shares = recoveryConfig.SecretThreshold, recoveryConfig.SecretShares
+		}
+	}
+
 	return &SealStatusResponse{
 		Type:             sealConfig.Type,
 		Initialized:      init,
 		Sealed:           b.Sealed(),
-		T:                sealConfig.SecretThreshold,
-		N:                sealConfig.SecretShares,
+		T:                threshold,
+		N:                shares,
 		Progress:         progress,
 		Nonce:            nonce,
 		RecoverySeal:     seal.RecoveryKeySupported(),
@@ -607,6 +835,77 @@ func (sm *SealManager) InitializeBarrier(ctx context.Context, ns *namespace.Name
 	}
 
 	return sealKeyShares, nil
+}
+
+// InitializeRecovery stores the recovery configuration of a namespace
+// protected by an auto seal and, unless generation is deferred with zero
+// shares, generates its recovery key and returns the recovery key shares.
+func (sm *SealManager) InitializeRecovery(ctx context.Context, ns *namespace.Namespace, recoveryConfig *SealConfig) ([][]byte, error) {
+	seal := sm.NamespaceSeal(ns.UUID)
+	if seal == nil {
+		return nil, ErrNotSealable
+	}
+	if !seal.RecoveryKeySupported() {
+		return nil, errors.New("namespace seal does not support recovery keys")
+	}
+
+	if err := seal.SetRecoveryConfig(ctx, recoveryConfig); err != nil {
+		return nil, fmt.Errorf("failed to set recovery config: %w", err)
+	}
+
+	if recoveryConfig.SecretShares == 0 {
+		return nil, nil
+	}
+
+	recoveryKey, recoveryKeyShares, err := sm.core.generateShares(recoveryConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate namespace recovery key: %w", err)
+	}
+
+	if err := seal.SetRecoveryKey(ctx, recoveryKey); err != nil {
+		return nil, fmt.Errorf("failed to set recovery key: %w", err)
+	}
+
+	return recoveryKeyShares, nil
+}
+
+// StoredRootKey decrypts, through the seal wrapper, the root key stored for a
+// namespace protected by an auto seal. It calls the seal wrapper, so it must
+// not be called with the lock held.
+func (sm *SealManager) StoredRootKey(ctx context.Context, ns *namespace.Namespace) ([]byte, error) {
+	seal := sm.NamespaceSeal(ns.UUID)
+	if seal == nil {
+		return nil, ErrNotSealable
+	}
+	if seal.BarrierType() == vaultseal.WrapperTypeShamir {
+		return nil, errors.New("shamir sealed namespaces have no stored root key")
+	}
+
+	storedKeys, err := seal.GetStoredKeys(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("unable to retrieve stored keys: %w", err)
+	}
+	if len(storedKeys) != 1 {
+		return nil, fmt.Errorf("expected exactly one stored key, got %d", len(storedKeys))
+	}
+
+	return storedKeys[0], nil
+}
+
+// UnsealWithStoredKeys unseals the barrier of a namespace protected by an auto
+// seal, using the root key stored encrypted by its seal wrapper. No key shares
+// are needed; it is a no-op if the namespace is already unsealed.
+func (sm *SealManager) UnsealWithStoredKeys(ctx context.Context, ns *namespace.Namespace) error {
+	if b := sm.NamespaceBarrier(ns.Path); b != nil && !b.Sealed() {
+		return nil
+	}
+
+	rootKey, err := sm.StoredRootKey(ctx, ns)
+	if err != nil {
+		return err
+	}
+
+	return sm.UnsealWithRootKey(ctx, ns, rootKey)
 }
 
 // UnsealWithRootKey is used for standby<->active key sharing, passing root
