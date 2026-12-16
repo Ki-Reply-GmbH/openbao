@@ -83,6 +83,9 @@ type CreateNamespaceInput struct {
 	// If empty the namespace is not sealable.
 	Seal    string   `json:"seal,omitempty"`
 	PGPKeys []string `json:"pgp_keys,omitempty"`
+	// RecoveryPGPKeys encrypts the recovery key shares of a namespace protected
+	// by an auto seal, as PGPKeys does for the unseal key shares of Shamir seals.
+	RecoveryPGPKeys []string `json:"recovery_pgp_keys,omitempty"`
 }
 
 // CreateNamespaceOutput is returned by CreateNamespace.
@@ -95,6 +98,11 @@ type CreateNamespaceOutput struct {
 	CustomMetadata map[string]string `json:"custom_metadata"`
 	KeyShares      []string          `json:"key_shares"`
 	KeyThreshold   int               `json:"key_threshold"`
+
+	// RecoveryKeyShares and RecoveryKeyThreshold are set instead of KeyShares
+	// and KeyThreshold for a namespace protected by an auto seal.
+	RecoveryKeyShares    []string `json:"recovery_key_shares"`
+	RecoveryKeyThreshold int      `json:"recovery_key_threshold"`
 }
 
 // PatchNamespaceInput is the input for the PatchNamespace operation.

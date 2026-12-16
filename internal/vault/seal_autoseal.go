@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	log "github.com/hashicorp/go-hclog"
+	uuid "github.com/hashicorp/go-uuid"
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	"github.com/openbao/openbao/sdk/v2/physical"
 	"github.com/openbao/openbao/v2/internal/vault/barrier"
@@ -577,4 +578,53 @@ func (d *autoSeal) StopHealthCheck() {
 		close(d.healthCheckStop)
 		d.healthCheckStop = nil
 	}
+}
+
+// sealTestValueSize is the size of the random value used to verify that an
+// auto seal works for both encryption and decryption.
+const sealTestValueSize = 32
+
+// VerifyRoundTrip encrypts a random test value with the seal wrapper and
+// decrypts it again, checking the result. This proves that the wrapper works
+// in both directions, which matters for public key encryption.
+func (d *autoSeal) VerifyRoundTrip(ctx context.Context) error {
+	testValue, err := uuid.GenerateRandomBytes(sealTestValueSize)
+	if err != nil {
+		return fmt.Errorf("failed to generate seal test value: %w", err)
+	}
+
+	blob, err := d.Encrypt(ctx, testValue)
+	if err != nil {
+		return fmt.Errorf("failed to encrypt seal test value: %w", err)
+	}
+
+	plaintext, err := d.Decrypt(ctx, blob)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt seal test value: %w", err)
+	}
+
+	if !bytes.Equal(testValue, plaintext) {
+		return errors.New("seal test value did not decrypt to the expected value")
+	}
+
+	return nil
+}
+
+// SetWrapperConfig stores the configuration of the seal wrapper of a namespace,
+// next to its seal configuration and through the same configuration access.
+func (d *autoSeal) SetWrapperConfig(ctx context.Context, config map[string]string) error {
+	if err := d.checkCore(); err != nil {
+		return err
+	}
+
+	buf, err := json.Marshal(config)
+	if err != nil {
+		return fmt.Errorf("failed to encode seal wrapper configuration: %w", err)
+	}
+
+	if err := d.configAccess.Put(ctx, d.metaPrefix+namespaceSealWrapperConfigPath, buf); err != nil {
+		return fmt.Errorf("failed to write seal wrapper configuration: %w", err)
+	}
+
+	return nil
 }
