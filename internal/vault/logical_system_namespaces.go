@@ -73,12 +73,22 @@ func (b *SystemBackend) namespacePaths() []*framework.Path {
 		"key_shares": {
 			Type:        framework.TypeMap,
 			Required:    false,
-			Description: "Key shares used to combine into unseal/recovery key of the namespace.",
+			Description: "Key shares used to combine into unseal key of the namespace.",
 		},
 		"key_threshold": {
 			Type:        framework.TypeInt,
 			Required:    false,
-			Description: "Number of keys required to reconstruct unseal/recovery key of the namespace.",
+			Description: "Number of keys required to reconstruct unseal key of the namespace.",
+		},
+		"recovery_key_shares": {
+			Type:        framework.TypeStringSlice,
+			Required:    false,
+			Description: "Recovery key shares of a namespace protected by an auto seal.",
+		},
+		"recovery_key_threshold": {
+			Type:        framework.TypeInt,
+			Required:    false,
+			Description: "Number of recovery key shares required to reconstruct the recovery key of a namespace protected by an auto seal.",
 		},
 	}
 

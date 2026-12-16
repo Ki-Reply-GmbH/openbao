@@ -83,6 +83,9 @@ type CreateNamespaceInput struct {
 	// If empty the namespace is not sealable.
 	Seal    string   `json:"seal,omitempty"`
 	PGPKeys []string `json:"pgp_keys,omitempty"`
+	// RecoveryPGPKeys encrypts the recovery key shares of a namespace protected
+	// by an auto seal, as PGPKeys does for the unseal key shares of Shamir seals.
+	RecoveryPGPKeys []string `json:"recovery_pgp_keys,omitempty"`
 }
 
 // CreateNamespaceOutput is returned by CreateNamespace.
