@@ -57,12 +57,22 @@ func TestNamespaceStore_AutoUnsealRetry(t *testing.T) {
 		breakConfig func(t *testing.T, c *Core, ns *namespace.Namespace)
 		// manuallySealed seals the namespace manually before the restart.
 		manuallySealed bool
+		// fixViaAPI restores a working configuration through the config/seal
+		// endpoint instead of writing it to storage directly.
+		fixViaAPI bool
 	}{
+		{
+			name: "stored keys cannot be decrypted",
+			breakConfig: func(t *testing.T, c *Core, ns *namespace.Namespace) {
+				testWriteNamespaceWrapperConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 9))
+			},
+		},
 		{
 			name: "wrapper cannot be configured",
 			breakConfig: func(t *testing.T, c *Core, ns *namespace.Namespace) {
 				testWriteNamespaceWrapperConfig(t, c, ns, "test-key", "")
 			},
+			fixViaAPI: true,
 		},
 		{
 			name: "manually sealed namespace stays sealed",
@@ -125,7 +135,14 @@ func TestNamespaceStore_AutoUnsealRetry(t *testing.T) {
 
 			// Once the seal wrapper works again, the retry unseals the namespace and
 			// its data is available again.
-			testWriteNamespaceWrapperConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 1))
+			if tt.fixViaAPI {
+				req := logical.TestRequest(t, logical.UpdateOperation, "namespaces/foo/config/seal")
+				req.Data["seal"] = testStaticSealStanza("")
+				_, err := c.systemBackend.HandleRequest(rootCtx, req)
+				require.NoError(t, err)
+			} else {
+				testWriteNamespaceWrapperConfig(t, c, ns, "test-key", fmt.Sprintf("%064x", 1))
+			}
 			require.Equal(t, 0, c.namespaceStore.retryPendingAutoUnseal(rootCtx))
 			require.Empty(t, c.sealManager.PendingAutoUnseal())
 			if tt.manuallySealed {

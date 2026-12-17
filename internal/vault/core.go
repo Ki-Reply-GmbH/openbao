@@ -2244,6 +2244,10 @@ func (s standardUnsealStrategy) unseal(ctx context.Context, logger log.Logger, c
 	c.metricsCh = make(chan struct{})
 	go c.emitMetricsActiveNode(c.metricsCh)
 
+	// Re-encrypt the keys of auto sealed namespaces whose KMS key changed. This
+	// calls the KMS of each namespace, which must not delay the active node.
+	go c.sealManager.UpgradeNamespaceKeys(c.activeContext.Load())
+
 	// Establish version timestamps at the end of unseal on active nodes only.
 	return c.handleVersionTimeStamps(ctx)
 }

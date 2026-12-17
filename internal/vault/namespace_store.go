@@ -411,7 +411,14 @@ func (ns *NamespaceStore) retryAutoUnseal(ctx context.Context, uuid string, pend
 		return false
 	}
 
-	if err := sm.SetSeal(ctx, &pending.sealConfig, target, false); err != nil {
+	// Build the seal from the stored configuration, or rebuild it if one
+	// exists, so that a configuration updated meanwhile is picked up.
+	if sm.NamespaceSeal(uuid) == nil {
+		err = sm.SetSeal(ctx, &pending.sealConfig, target, false)
+	} else {
+		err = sm.ReloadNamespaceSeal(ctx, target)
+	}
+	if err != nil {
 		ns.logger.Debug("namespace seal wrapper still unavailable", "namespace", target.Path, "error", err)
 		return false
 	}
