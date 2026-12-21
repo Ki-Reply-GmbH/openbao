@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	wrapping "github.com/openbao/go-kms-wrapping/v2"
 	"github.com/openbao/go-kms-wrapping/wrappers/static/v2"
@@ -204,9 +205,10 @@ func TestNamespaceStore_AutoUnsealOnNode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c.namespaceStore.autoUnsealOnNode(rootCtx, ns)
-			require.False(t, c.NamespaceSealed(ns))
-			require.Empty(t, c.sealManager.PendingAutoUnseal())
+			c.namespaceStore.autoUnsealOnNode(ns)
+			require.Eventually(t, func() bool {
+				return !c.NamespaceSealed(ns) && len(c.sealManager.PendingAutoUnseal()) == 0
+			}, 10*time.Second, 10*time.Millisecond)
 		})
 	}
 }
@@ -244,7 +246,7 @@ func TestNamespaceStore_InvalidateUnavailableWrapper(t *testing.T) {
 			child, _, err := s.Invalidate(rootCtx, namespace.RootNamespaceUUID, ns.UUID)
 			require.NoError(t, err)
 			require.True(t, c.NamespaceSealed(child))
-			s.autoUnsealOnNode(rootCtx, child)
+			s.autoUnsealOnNode(child)
 			require.True(t, c.NamespaceSealed(child))
 			require.Equal(t, 1, s.retryPendingAutoUnseal(rootCtx))
 

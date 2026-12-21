@@ -212,10 +212,11 @@ func (sm *SealManager) SetSeal(ctx context.Context, sealConfig *SealConfig, ns *
 	// key management service, or a transit seal served by this same server,
 	// cannot block other requests.
 	sm.lock.Lock()
-	if _, ok := sm.sealByNamespace[ns.UUID]; ok {
+	if _, ok := sm.sealByNamespace[ns.UUID]; ok || ctx.Err() != nil {
+		// Already set by another caller, or this node was sealed meanwhile.
 		sm.lock.Unlock()
 		_ = nsSeal.Finalize(ctx)
-		return nil
+		return ctx.Err()
 	}
 
 	nsBarrier := barrier.NewAESGCMBarrier(sm.core.physical, ns)
@@ -455,11 +456,11 @@ func (sm *SealManager) refreshNamespaceSeal(ctx context.Context, ns *namespace.N
 	}
 
 	sm.lock.Lock()
-	if sm.sealByNamespace[ns.UUID] != current {
-		// The namespace was removed meanwhile.
+	if sm.sealByNamespace[ns.UUID] != current || ctx.Err() != nil {
+		// The namespace was removed, or this node was sealed meanwhile.
 		sm.lock.Unlock()
 		_ = newSeal.Finalize(ctx)
-		return nil
+		return ctx.Err()
 	}
 	sm.swapNamespaceSeal(ns, newSeal, metadata)
 	sm.lock.Unlock()
@@ -1423,8 +1424,12 @@ func (c *Core) SetNamespaceKeys(rpcCtx context.Context, keys map[string][]byte) 
 		}
 
 		go func() {
-			if err := c.namespaceStore.unsealNamespace(c.activeContext.Load(), ns); err != nil {
+			deferred, err := c.namespaceStore.unsealNamespace(c.activeContext.Load(), ns)
+			if err != nil {
 				c.logger.Error("failed to load namespace after unseal", "error", err, "ns", uuid)
+			}
+			if len(deferred) > 0 {
+				c.namespaceStore.wakeAutoUnsealRetry()
 			}
 		}()
 	}

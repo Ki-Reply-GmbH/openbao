@@ -542,9 +542,9 @@ func (ij *invalidationJob) namespaceInvalidation(ctx context.Context) error {
 		return nil
 	case ij.im.core.NamespaceSealed(child):
 		// A namespace protected by an auto seal is unsealed by this node with
-		// its own seal wrapper; this runs in the background to keep seal
+		// its own seal wrapper; the background retry does it to keep seal
 		// wrapper calls out of the invalidation queue.
-		go ij.im.core.namespaceStore.autoUnsealOnNode(ij.im.core.activeContext.Load(), child)
+		ij.im.core.namespaceStore.autoUnsealOnNode(child)
 		return nil
 	}
 
