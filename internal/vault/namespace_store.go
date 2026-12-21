@@ -411,7 +411,14 @@ func (ns *NamespaceStore) retryAutoUnseal(ctx context.Context, uuid string, pend
 		return false
 	}
 
-	if err := sm.SetSeal(ctx, &pending.sealConfig, target, false); err != nil {
+	// Build the seal from the stored configuration, or rebuild it if the
+	// configuration was updated meanwhile.
+	if sm.NamespaceSeal(uuid) == nil {
+		err = sm.SetSeal(ctx, &pending.sealConfig, target, false)
+	} else {
+		err = sm.RefreshNamespaceSeal(ctx, target)
+	}
+	if err != nil {
 		ns.logger.Debug("namespace seal wrapper still unavailable", "namespace", target.Path, "error", err)
 		return false
 	}
@@ -1275,6 +1282,15 @@ func (ns *NamespaceStore) UnsealNamespace(ctx context.Context, path string, key 
 	parent, err := namespace.FromContext(ctx)
 	if err != nil {
 		return false, fmt.Errorf("error loading parent namespace from context: %w", err)
+	}
+
+	// An auto seal namespace unsealed with its recovery key shares must use the
+	// latest seal configuration. Refreshing the seal may call the seal wrapper,
+	// so it runs before the namespace lock is taken.
+	if target, err := ns.GetNamespaceByPath(ctx, path); err == nil && target != nil {
+		if err := ns.core.sealManager.RefreshNamespaceSeal(ctx, target); err != nil {
+			return false, fmt.Errorf("failed to refresh namespace seal: %w", err)
+		}
 	}
 
 	ns.lock.Lock()

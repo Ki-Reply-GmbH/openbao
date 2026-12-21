@@ -467,6 +467,9 @@ func (ij *invalidationJob) Execute() error {
 		// this is handled via periodicCheckKeyringUpgrades(...)
 		// for root namespace while run by read-disabled standby nodes.
 		return ij.keyringTermInvalidation(ctx, ns.Path)
+	case ij.nsKey == namespaceSealWrapperConfigPath:
+		// Nothing to do: every node reads the seal wrapper configuration of a
+		// namespace again before using its seal, see RefreshNamespaceSeal.
 	case isCoreKeyPath(ij.nsKey):
 		// No need to invalidate these entries.
 	case strings.HasPrefix(ij.key, coreLeaderPrefix):

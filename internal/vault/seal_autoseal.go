@@ -42,6 +42,10 @@ type autoSeal struct {
 	recoveryConfig atomic.Pointer[SealConfig]
 	configAccess   StorageAccess
 
+	// wrapperConfig is the configuration the wrapper of a namespace seal was
+	// built from, compared with the stored one to detect updates.
+	wrapperConfig map[string]string
+
 	healthCheckEnabled           bool
 	healthCheckTimeout           time.Duration
 	healthCheckInterval          time.Duration

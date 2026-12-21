@@ -14,8 +14,10 @@ import (
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/v2/internal/helper/configutil"
 	"github.com/openbao/openbao/v2/internal/helper/namespace"
 	"github.com/openbao/openbao/v2/internal/vault/barrier"
+	vaultseal "github.com/openbao/openbao/v2/internal/vault/seal"
 )
 
 func (b *SystemBackend) namespaceSealPaths() []*framework.Path {
@@ -51,6 +53,58 @@ func (b *SystemBackend) namespaceSealPaths() []*framework.Path {
 	}
 
 	return []*framework.Path{
+		// This path must come before "namespaces/<path>/seal", which would
+		// otherwise also match "<path>/config/seal".
+		{
+			Pattern: "namespaces/(?P<path>.+)/config/seal",
+			DisplayAttrs: &framework.DisplayAttributes{
+				OperationPrefix: "namespaces",
+				OperationSuffix: "seal-config",
+			},
+			Fields: map[string]*framework.FieldSchema{
+				"path": namespacePathSchema,
+				"seal": {
+					Type:        framework.TypeString,
+					Description: "New seal configuration, as an HCL or JSON string with a single seal stanza of the current seal type.",
+				},
+			},
+
+			Operations: map[logical.Operation]framework.OperationHandler{
+				logical.ReadOperation: &framework.PathOperation{
+					Summary:  "Read the non-sensitive seal configuration metadata of a namespace.",
+					Callback: b.handleNamespaceSealConfigRead(),
+					Responses: map[int][]framework.Response{
+						http.StatusOK: {{
+							Description: http.StatusText(http.StatusOK),
+							Fields: map[string]*framework.FieldSchema{
+								"type": {
+									Type:     framework.TypeString,
+									Required: true,
+								},
+								"metadata": {
+									Type:     framework.TypeMap,
+									Required: true,
+								},
+							},
+						}},
+					},
+				},
+				logical.UpdateOperation: &framework.PathOperation{
+					Summary:  "Update the auto seal configuration of a namespace.",
+					Callback: b.handleNamespaceSealConfigUpdate(),
+					Responses: map[int][]framework.Response{
+						http.StatusNoContent: {{
+							Description: http.StatusText(http.StatusNoContent),
+						}},
+					},
+					ForwardPerformanceStandby: true,
+				},
+			},
+
+			HelpSynopsis:    strings.TrimSpace(sysNamespacesSealsHelp["namespaces-seal"][0]),
+			HelpDescription: strings.TrimSpace(sysNamespacesSealsHelp["namespaces-seal"][1]),
+		},
+
 		{
 			Pattern: "namespaces/(?P<path>.+)/seal-status",
 			DisplayAttrs: &framework.DisplayAttributes{
@@ -179,6 +233,108 @@ func (b *SystemBackend) namespaceSealPaths() []*framework.Path {
 			HelpDescription: "Physically deletes a sealed namespace by wiping its storage. Requires sudo privilege. Pass force=true to also delete child namespaces.",
 		},
 	}
+}
+
+// handleNamespaceSealConfigRead handles reads of the
+// "/sys/namespaces/<path>/config/seal" endpoint.
+func (b *SystemBackend) handleNamespaceSealConfigRead() framework.OperationFunc {
+	return func(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
+		path, err := namespace.ParseName(data.Get("path").(string))
+		if err != nil {
+			return handleError(err)
+		}
+
+		ns, err := b.Core.namespaceStore.GetNamespaceByPath(ctx, path)
+		if err != nil {
+			return handleError(err)
+		}
+		if ns == nil {
+			return nil, fmt.Errorf("namespace %q doesn't exist", path)
+		}
+
+		// Report the metadata of the latest configuration, which may have been
+		// updated on another node.
+		if err := b.Core.sealManager.RefreshNamespaceSeal(ctx, ns); err != nil {
+			return handleError(err)
+		}
+
+		sealType, metadata, err := b.Core.sealManager.NamespaceSealMetadata(ns)
+		if err != nil {
+			return handleError(err)
+		}
+
+		return &logical.Response{
+			Data: map[string]any{
+				"type":     sealType,
+				"metadata": metadata,
+			},
+		}, nil
+	}
+}
+
+// handleNamespaceSealConfigUpdate handles updates of the
+// "/sys/namespaces/<path>/config/seal" endpoint.
+func (b *SystemBackend) handleNamespaceSealConfigUpdate() framework.OperationFunc {
+	return func(ctx context.Context, req *logical.Request, data *framework.FieldData) (*logical.Response, error) {
+		path, err := namespace.ParseName(data.Get("path").(string))
+		if err != nil {
+			return handleError(err)
+		}
+
+		sealString, ok := data.Get("seal").(string)
+		if !ok || sealString == "" {
+			return logical.ErrorResponse("missing seal configuration"), logical.ErrInvalidRequest
+		}
+
+		sealType, wrapperConfig, err := parseAutoSealUpdateConfig(sealString)
+		if err != nil {
+			return logical.ErrorResponse("invalid seal config: %v", err), logical.ErrInvalidRequest
+		}
+
+		ns, err := b.Core.namespaceStore.GetNamespaceByPath(ctx, path)
+		if err != nil {
+			return handleError(err)
+		}
+		if ns == nil {
+			return nil, fmt.Errorf("namespace %q doesn't exist", path)
+		}
+
+		if err := b.Core.sealManager.UpdateNamespaceSeal(ctx, ns, sealType, wrapperConfig); err != nil {
+			return handleError(err)
+		}
+
+		return nil, nil
+	}
+}
+
+// parseAutoSealUpdateConfig returns the seal wrapper type and configuration of
+// a seal stanza. The recovery key is left unchanged on update, so recovery
+// settings are rejected, as are Shamir settings.
+func parseAutoSealUpdateConfig(sealString string) (string, map[string]string, error) {
+	kmses, err := configutil.ParseKMSes(sealString)
+	if err != nil {
+		return "", nil, fmt.Errorf("unable to parse seal config: %w", err)
+	}
+	if len(kmses) != 1 {
+		return "", nil, errors.New("seal config must contain exactly one seal stanza")
+	}
+
+	kms := kmses[0]
+	if kms.Type == vaultseal.WrapperTypeShamir.String() {
+		return "", nil, errors.New("shamir seal configuration cannot be updated")
+	}
+
+	wrapperConfig := make(map[string]string, len(kms.Config))
+	for key, val := range kms.Config {
+		switch key {
+		case "shares", "threshold", "recovery_shares", "recovery_threshold":
+			return "", nil, fmt.Errorf("%s cannot be changed when updating the seal configuration", key)
+		default:
+			wrapperConfig[key] = val
+		}
+	}
+
+	return kms.Type, wrapperConfig, nil
 }
 
 // handleNamespaceSealStatus handles the "/sys/namespaces/<path>/seal-status"
@@ -352,6 +508,12 @@ This path responds to the following HTTP methods.
 
 	DELETE /<path>/delete-sealed
 		Delete a sealed namespace by wiping its storage.
+
+	GET /<path>/config/seal
+		Returns the seal type and the non-sensitive seal configuration metadata.
+
+	PUT /<path>/config/seal
+		Updates the auto seal configuration of the namespace.
 		`,
 	},
 }
