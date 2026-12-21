@@ -5,6 +5,7 @@ package vault
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -123,11 +124,12 @@ func TestNamespaceBackend_UpdateSealConfig(t *testing.T) {
 			require.NoError(t, err)
 			newSeal.SetCore(c)
 			newSeal.SetMetaPrefix(NamespaceStoragePathPrefix(ns))
+			newSeal.SetConfigAccess(c.barrier)
 			require.NoError(t, verifyNamespaceSealSwap(rootCtx, newSeal))
 
-			// Reloading from storage, as standby nodes do on invalidation,
-			// yields the updated configuration.
-			require.NoError(t, c.sealManager.ReloadNamespaceSeal(rootCtx, ns))
+			// Refreshing from storage, as every node does before using the
+			// seal, keeps the updated configuration.
+			require.NoError(t, c.sealManager.RefreshNamespaceSeal(rootCtx, ns))
 			_, metadata, err := c.sealManager.NamespaceSealMetadata(ns)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantKeyID, metadata["current_key_id"])
@@ -147,8 +149,8 @@ func TestNamespaceBackend_UpdateSealConfig(t *testing.T) {
 	}
 }
 
-// testNamespaceStoredKeyID returns the id of the KMS key that the stored keys of
-// a namespace are encrypted with.
+// testNamespaceStoredKeyID returns the id of the wrapper key that the stored
+// keys of a namespace are encrypted with.
 func testNamespaceStoredKeyID(t *testing.T, c *Core, ns *namespace.Namespace) string {
 	t.Helper()
 	pe, err := c.physical.Get(context.Background(), NamespaceStoragePathPrefix(ns)+StoredBarrierKeysPath)
@@ -159,48 +161,106 @@ func testNamespaceStoredKeyID(t *testing.T, c *Core, ns *namespace.Namespace) st
 	return blobInfo.KeyInfo.KeyId
 }
 
-// TestSealManager_UpgradeNamespaceKeysStaleSeal verifies that a node holding an
-// outdated seal configuration does not re-encrypt keys with the previous KMS key.
-func TestSealManager_UpgradeNamespaceKeysStaleSeal(t *testing.T) {
-	c, _, _ := TestCoreUnsealed(t)
-	ctx := namespace.RootContext(context.Background())
-	ns := testCreateStaticNamespace(t, c)
-
-	update := func(stanza string) {
-		sealType, wrapperConfig, err := parseAutoSealUpdateConfig(stanza)
-		require.NoError(t, err)
-		require.NoError(t, c.sealManager.UpdateNamespaceSeal(ctx, ns, sealType, wrapperConfig))
+// TestSealManager_StaleSealIsRefreshed verifies that a node holding an outdated
+// seal configuration refreshes it before writing keys, so that they are never
+// encrypted with the previous wrapper key.
+func TestSealManager_StaleSealIsRefreshed(t *testing.T) {
+	tests := []struct {
+		name string
+		// writeKeys writes the stored keys of the namespace through its seal.
+		writeKeys func(t *testing.T, c *Core, ns *namespace.Namespace)
+	}{
+		{
+			name: "re-encryption after unseal",
+			writeKeys: func(t *testing.T, c *Core, ns *namespace.Namespace) {
+				c.sealManager.UpgradeNamespaceKeys(namespace.RootContext(context.Background()))
+			},
+		},
+		{
+			name: "root key rotation",
+			writeKeys: func(t *testing.T, c *Core, ns *namespace.Namespace) {
+				require.NoError(t, c.sealManager.RotateBarrierRootKey(namespace.RootContext(context.Background()), ns))
+			},
+		},
 	}
 
-	// Keep a seal which still prefers the old key, as a node would that missed
-	// the last configuration update.
-	update(testStaticKeyStanza("test-key", 1, "key-2", 2))
-	stale := c.sealManager.NamespaceSeal(ns.UUID)
-	update(testStaticKeyStanza("key-2", 2, "test-key", 1))
-	require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _, _ := TestCoreUnsealed(t)
+			ctx := namespace.RootContext(context.Background())
+			ns := testCreateStaticNamespace(t, c)
 
-	c.sealManager.lock.Lock()
-	c.sealManager.sealByNamespace[ns.UUID] = stale
-	c.sealManager.lock.Unlock()
+			update := func(stanza string) {
+				sealType, wrapperConfig, err := parseAutoSealUpdateConfig(stanza)
+				require.NoError(t, err)
+				require.NoError(t, c.sealManager.UpdateNamespaceSeal(ctx, ns, sealType, wrapperConfig))
+			}
 
-	c.sealManager.UpgradeNamespaceKeys(ctx)
-	require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
+			// Keep a seal which still prefers the old key, as a node would
+			// that missed the last configuration update.
+			update(testStaticKeyStanza("test-key", 1, "key-2", 2))
+			stale := c.sealManager.NamespaceSeal(ns.UUID)
+			update(testStaticKeyStanza("key-2", 2, "test-key", 1))
+			require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
+
+			c.sealManager.lock.Lock()
+			c.sealManager.sealByNamespace[ns.UUID] = stale
+			c.sealManager.lock.Unlock()
+
+			tt.writeKeys(t, c, ns)
+			require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
+		})
+	}
 }
 
-// hookedBackend calls onGet after reading the entry at the given path, and before
-// returning it to the caller.
+// hookedBackend calls onGet, if set, after reading the entry at the given path,
+// and fails writes to that path with putErr, if set.
 type hookedBackend struct {
 	physical.Backend
-	path  string
-	onGet func()
+	path   string
+	onGet  func()
+	putErr error
 }
 
 func (b *hookedBackend) Get(ctx context.Context, key string) (*physical.Entry, error) {
 	entry, err := b.Backend.Get(ctx, key)
-	if key == b.path {
+	if key == b.path && b.onGet != nil {
 		b.onGet()
 	}
 	return entry, err
+}
+
+func (b *hookedBackend) Put(ctx context.Context, entry *physical.Entry) error {
+	if entry.Key == b.path && b.putErr != nil {
+		return b.putErr
+	}
+	return b.Backend.Put(ctx, entry)
+}
+
+// TestSealManager_UpdateNamespaceSealUpgradeFailure verifies that an update
+// fails while the stored keys still need the previous key, and that retrying
+// the update completes it.
+func TestSealManager_UpdateNamespaceSealUpgradeFailure(t *testing.T) {
+	c, _, _ := TestCoreUnsealed(t)
+	ctx := namespace.RootContext(context.Background())
+	ns := testCreateStaticNamespace(t, c)
+
+	sealType, wrapperConfig, err := parseAutoSealUpdateConfig(testStaticKeyStanza("key-2", 2, "test-key", 1))
+	require.NoError(t, err)
+
+	storage := c.physical
+	c.physical = &hookedBackend{
+		Backend: storage,
+		path:    NamespaceStoragePathPrefix(ns) + StoredBarrierKeysPath,
+		putErr:  errors.New("storage unavailable"),
+	}
+	err = c.sealManager.UpdateNamespaceSeal(ctx, ns, sealType, wrapperConfig)
+	require.ErrorContains(t, err, "still encrypted with the previous key")
+	require.Equal(t, "test-key", testNamespaceStoredKeyID(t, c, ns))
+
+	c.physical = storage
+	require.NoError(t, c.sealManager.UpdateNamespaceSeal(ctx, ns, sealType, wrapperConfig))
+	require.Equal(t, "key-2", testNamespaceStoredKeyID(t, c, ns))
 }
 
 // TestSealManager_UpgradeKeysDuringRotation verifies that re-encrypting the

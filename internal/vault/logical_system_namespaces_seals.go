@@ -14,8 +14,10 @@ import (
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/openbao/openbao/v2/internal/helper/configutil"
 	"github.com/openbao/openbao/v2/internal/helper/namespace"
 	"github.com/openbao/openbao/v2/internal/vault/barrier"
+	vaultseal "github.com/openbao/openbao/v2/internal/vault/seal"
 )
 
 func (b *SystemBackend) namespaceSealPaths() []*framework.Path {
@@ -250,6 +252,12 @@ func (b *SystemBackend) handleNamespaceSealConfigRead() framework.OperationFunc 
 			return nil, fmt.Errorf("namespace %q doesn't exist", path)
 		}
 
+		// Report the metadata of the latest configuration, which may have been
+		// updated on another node.
+		if err := b.Core.sealManager.RefreshNamespaceSeal(ctx, ns); err != nil {
+			return handleError(err)
+		}
+
 		sealType, metadata, err := b.Core.sealManager.NamespaceSealMetadata(ns)
 		if err != nil {
 			return handleError(err)
@@ -297,6 +305,36 @@ func (b *SystemBackend) handleNamespaceSealConfigUpdate() framework.OperationFun
 
 		return nil, nil
 	}
+}
+
+// parseAutoSealUpdateConfig returns the seal wrapper type and configuration of
+// a seal stanza. The recovery key is left unchanged on update, so recovery
+// settings are rejected, as are Shamir settings.
+func parseAutoSealUpdateConfig(sealString string) (string, map[string]string, error) {
+	kmses, err := configutil.ParseKMSes(sealString)
+	if err != nil {
+		return "", nil, fmt.Errorf("unable to parse seal config: %w", err)
+	}
+	if len(kmses) != 1 {
+		return "", nil, errors.New("seal config must contain exactly one seal stanza")
+	}
+
+	kms := kmses[0]
+	if kms.Type == vaultseal.WrapperTypeShamir.String() {
+		return "", nil, errors.New("shamir seal configuration cannot be updated")
+	}
+
+	wrapperConfig := make(map[string]string, len(kms.Config))
+	for key, val := range kms.Config {
+		switch key {
+		case "shares", "threshold", "recovery_shares", "recovery_threshold":
+			return "", nil, fmt.Errorf("%s cannot be changed when updating the seal configuration", key)
+		default:
+			wrapperConfig[key] = val
+		}
+	}
+
+	return kms.Type, wrapperConfig, nil
 }
 
 // handleNamespaceSealStatus handles the "/sys/namespaces/<path>/seal-status"

@@ -78,6 +78,12 @@ func (sm *SealManager) setRotationConfig(nsUUID string, recovery bool, newConfig
 func (sm *SealManager) RotateBarrierRootKey(ctx context.Context, ns *namespace.Namespace) error {
 	defer sm.lockStoredKeys(ns.UUID)()
 
+	// The seal may predate a configuration update made by another node, and
+	// would write the new keys with the previous key of the seal wrapper.
+	if err := sm.refreshNamespaceSeal(ctx, ns); err != nil {
+		return fmt.Errorf("failed to refresh namespace seal: %w", err)
+	}
+
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
@@ -146,6 +152,12 @@ func (sm *SealManager) RotateBarrierKey(ctx context.Context, ns *namespace.Names
 func (sm *SealManager) InitRotation(ctx context.Context, ns *namespace.Namespace, newConfig *SealConfig, recovery bool) (*RekeyResult, error) {
 	defer sm.lockStoredKeys(ns.UUID)()
 
+	// The seal may predate a configuration update made by another node, and
+	// would write the new keys with the previous key of the seal wrapper.
+	if err := sm.refreshNamespaceSeal(ctx, ns); err != nil {
+		return nil, fmt.Errorf("failed to refresh namespace seal: %w", err)
+	}
+
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
@@ -191,6 +203,12 @@ func (sm *SealManager) CancelRotation(ctx context.Context, nsUUID string, recove
 // of barrier or recovery key.
 func (sm *SealManager) UpdateRotation(ctx context.Context, ns *namespace.Namespace, key []byte, nonce string, recovery bool) (*RekeyResult, error) {
 	defer sm.lockStoredKeys(ns.UUID)()
+
+	// The seal may predate a configuration update made by another node, and
+	// would write the new keys with the previous key of the seal wrapper.
+	if err := sm.refreshNamespaceSeal(ctx, ns); err != nil {
+		return nil, fmt.Errorf("failed to refresh namespace seal: %w", err)
+	}
 
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
@@ -700,6 +718,12 @@ func (sm *SealManager) requireVerification(rotationConfig *SealConfig, rotationR
 // VerifyRotation verifies the progress of the verification of the rotation operation.
 func (sm *SealManager) VerifyRotation(ctx context.Context, ns *namespace.Namespace, key []byte, nonce string, recovery bool) (ret *RekeyVerifyResult, err error) {
 	defer sm.lockStoredKeys(ns.UUID)()
+
+	// The seal may predate a configuration update made by another node, and
+	// would write the new keys with the previous key of the seal wrapper.
+	if err := sm.refreshNamespaceSeal(ctx, ns); err != nil {
+		return nil, fmt.Errorf("failed to refresh namespace seal: %w", err)
+	}
 
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
